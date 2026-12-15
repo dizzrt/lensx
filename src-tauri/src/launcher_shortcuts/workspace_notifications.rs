@@ -85,7 +85,6 @@ fn reconcile<R: Runtime>(app: &AppHandle<R>, workspace: &WorkspaceSession) {
     if service.inner.monitor_status() != MonitorStatus::ObserverStopped {
         service.inner.set_monitor(MonitorStatus::Unavailable);
     }
-    let snapshot = service.inner.snapshot();
     drop(service);
     if let Some(lease) = cancelled {
         emit(
@@ -98,7 +97,7 @@ fn reconcile<R: Runtime>(app: &AppHandle<R>, workspace: &WorkspaceSession) {
             },
         );
     }
-    emit(app, CHANGED, snapshot);
+    publish_changed(app);
     publish_failures(app);
 }
 
@@ -122,51 +121,106 @@ fn recheck_permission<R: Runtime>(
     app: &AppHandle<R>,
     workspace: &WorkspaceSession,
     preflight: impl FnOnce() -> bool,
-) {
-    let Ok(state) = state(app) else { return };
-    let Ok(mut service) = state.lock() else {
-        return;
+) -> Result<(), ShortcutError> {
+    let state = state(app)?;
+    let unavailable = || ShortcutError::new("unavailable");
+    let sample_key = |service: &DesktopService<R>| {
+        (
+            service.workspace_epoch,
+            service.inner.configuration_revision(),
+            service.inner.monitor_generation(),
+            service.inner.monitor_status(),
+        )
     };
-    if service.stopped || workspace.snapshot().interrupted || !service.inner.wants_monitor() {
-        return;
+    let before = {
+        let service = state.lock().map_err(|_| unavailable())?;
+        if !service.session_accepts_input()
+            || !service.inner.wants_monitor()
+            || service.inner.monitor_status() == MonitorStatus::ObserverStopped
+        {
+            return Ok(());
+        }
+        sample_key(&service)
+    };
+    // Do not hold shortcut state over a system call or overwrite a concurrent
+    // observer result, session interruption, or replacement configuration.
+    let permitted = preflight();
+    let mut service = state.lock().map_err(|_| unavailable())?;
+    if !workspace.allows(before.0)
+        || !service.session_accepts_input()
+        || !service.inner.wants_monitor()
+        || sample_key(&service) != before
+    {
+        return Err(unavailable());
     }
-    let current = service.inner.monitor_status();
-    if current == MonitorStatus::ObserverStopped {
-        return;
-    }
-    let status = match (current, preflight()) {
-        (_, false) => MonitorStatus::PermissionRequired,
+    let status = match (service.inner.monitor_status(), permitted) {
+        (MonitorStatus::PermissionRequired, false) => return Ok(()),
+        (_, false) => {
+            service.gesture.reset(monotonic_millis());
+            MonitorStatus::PermissionRequired
+        }
         (MonitorStatus::PermissionRequired, true) => MonitorStatus::Unavailable,
-        _ => return,
+        _ => return Ok(()),
     };
-    let snapshot = service
-        .inner
-        .set_monitor(status)
-        .then(|| service.inner.snapshot());
+    service.inner.set_monitor(status);
     drop(service);
-    if let Some(snapshot) = snapshot {
-        emit(app, CHANGED, snapshot);
-    }
+    publish_changed(app);
+    publish_failures(app);
+    Ok(())
 }
 
 /// Main-thread final check. A query can invalidate evidence; only a matching,
 /// freshly delivered workspace activation can grant it.
 pub(in crate::launcher_shortcuts) fn refresh_session<R: Runtime>(app: &AppHandle<R>) {
+    let _ = refresh_permission(app);
+}
+
+fn refresh_permission<R: Runtime>(app: &AppHandle<R>) -> Result<(), ShortcutError> {
     if !SUBSCRIPTIONS.with_borrow(|owner| owner.is_some()) {
-        return;
+        return Err(ShortcutError::new("unavailable"));
     }
-    if let Some(session) = app.try_state::<WorkspaceSession>() {
-        let epoch = session.snapshot().epoch;
-        let front = NSWorkspace::sharedWorkspace().frontmostApplication();
-        session.observe_frontmost(
-            epoch,
-            front.as_deref().map(login_surface),
-            unsafe { platform::IsSecureEventInputEnabled() },
-            false,
-        );
-        reconcile(app, &session);
-        recheck_permission(app, &session, preflight);
+    let session = app
+        .try_state::<WorkspaceSession>()
+        .ok_or_else(|| ShortcutError::new("unavailable"))?;
+    let epoch = session.snapshot().epoch;
+    let front = NSWorkspace::sharedWorkspace().frontmostApplication();
+    session.observe_frontmost(
+        epoch,
+        front.as_deref().map(login_surface),
+        unsafe { platform::IsSecureEventInputEnabled() },
+        false,
+    );
+    reconcile(app, &session);
+    recheck_permission(app, &session, preflight)
+}
+
+pub(in crate::launcher_shortcuts) fn refresh_monitor<R: Runtime>(
+    app: &AppHandle<R>,
+) -> Result<Snapshot, ShortcutError> {
+    checked_snapshot(app, || refresh_permission(app))
+}
+
+fn checked_snapshot<R: Runtime>(
+    app: &AppHandle<R>,
+    check: impl FnOnce() -> Result<(), ShortcutError>,
+) -> Result<Snapshot, ShortcutError> {
+    check()?;
+    let state = state(app)?;
+    let service = state
+        .lock()
+        .map_err(|_| ShortcutError::new("unavailable"))?;
+    if service.stopped
+        || service.inner.admission().stopped()
+        || service.workspace.snapshot().epoch != service.workspace_epoch
+    {
+        return Err(ShortcutError::new("unavailable"));
     }
+    let snapshot = service.inner.snapshot();
+    drop(service);
+    if snapshot.recovery_degraded {
+        ensure_recovery_visible(app);
+    }
+    Ok(snapshot)
 }
 
 pub(super) fn install<R: Runtime>(app: &AppHandle<R>, workspace: &WorkspaceSession) {
@@ -237,7 +291,7 @@ pub(super) fn install<R: Runtime>(app: &AppHandle<R>, workspace: &WorkspaceSessi
             matches,
         );
         reconcile(&activation_app, workspace);
-        recheck_permission(&activation_app, workspace, preflight);
+        let _ = recheck_permission(&activation_app, workspace, preflight);
         // Re-evaluate even when the permission value did not change. A
         // mismatched activation contributes no new evidence to the gate.
         ensure_recovery_visible(&activation_app);
@@ -262,18 +316,177 @@ pub(super) fn install<R: Runtime>(app: &AppHandle<R>, workspace: &WorkspaceSessi
         initial_desktop,
     );
     reconcile(app, workspace);
-    recheck_permission(app, workspace, preflight);
+    let _ = recheck_permission(app, workspace, preflight);
     ensure_recovery_visible(app);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launcher_shortcuts::monitor_exit_tests::monitored_service;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
+    fn delayed_observer_publications_use_the_current_same_revision_status() {
+        let app = tauri::test::mock_app();
+        let app = app.handle();
+        let (state, _directory) = monitored_service(app);
+        let workspace = app.state::<WorkspaceSession>();
+        let events = RefCell::new(Vec::new());
+        let enqueue = || {
+            snapshot_publication(Arc::clone(&state), |value| {
+                assert!(state.try_lock().is_ok(), "lock held during event delivery");
+                events.borrow_mut().push(value);
+            })
+        };
+        let active = state.lock().unwrap().inner.snapshot();
+        let delayed_active = enqueue();
+        recheck_permission(app, &workspace, || false).unwrap();
+        let revoked = state.lock().unwrap().inner.snapshot();
+        assert_ne!(active, revoked);
+        assert_eq!(active.configuration, revoked.configuration);
+        enqueue()();
+        delayed_active();
+        assert_eq!(events.take(), [revoked.clone(), revoked]);
+
+        // Reverse the race. A permission warning delayed until after a
+        // successful rebuild cannot reinstate an obsolete repair entry.
+        let delayed_warning = enqueue();
+        recheck_permission(app, &workspace, || true).unwrap();
+        state
+            .lock()
+            .unwrap()
+            .inner
+            .set_monitor(MonitorStatus::Active);
+        delayed_warning();
+        assert_eq!(events.take(), [active]);
+
+        let interrupted = enqueue();
+        workspace.notification(Interruption::Sleep, true);
+        interrupted();
+        assert!(events.take().is_empty());
+    }
+
+    #[test]
+    fn explicit_checks_return_unchanged_snapshots_and_never_activate_a_monitor() {
+        let app = tauri::test::mock_app();
+        let app = app.handle();
+        let (state, _directory) = monitored_service(app);
+        let workspace = app.state::<WorkspaceSession>();
+        let check = |granted| {
+            checked_snapshot(app, || {
+                recheck_permission(app, &workspace, || {
+                    assert!(state.try_lock().is_ok());
+                    granted
+                })
+            })
+            .unwrap()
+        };
+        assert_eq!(check(true), check(true));
+        let first = check(false);
+        assert_eq!(first, check(false));
+        assert_eq!(
+            first
+                .bindings
+                .iter()
+                .find(|b| b.target == LAUNCHER)
+                .unwrap()
+                .status,
+            BindingStatus::PermissionRequired
+        );
+        for status in [
+            MonitorStatus::PermissionRequired,
+            MonitorStatus::Unavailable,
+            MonitorStatus::EstablishmentFailed,
+            MonitorStatus::ObserverStopped,
+        ] {
+            state.lock().unwrap().inner.set_monitor(status);
+            let pending = check(true);
+            assert_eq!(pending.configuration, first.configuration);
+            assert_eq!(
+                pending
+                    .bindings
+                    .iter()
+                    .find(|b| b.target == LAUNCHER)
+                    .unwrap()
+                    .status,
+                BindingStatus::MonitorUnavailable
+            );
+        }
+    }
+
+    #[test]
+    fn revoked_access_rejects_queued_double_taps_and_clears_candidates_before_the_next_poll() {
+        let app = tauri::test::mock_app();
+        let app = app.handle();
+        let (state, _directory) = monitored_service(app);
+        let workspace = app.state::<WorkspaceSession>();
+        let (passive, chord) = {
+            let mut service = state.lock().unwrap();
+            crate::launcher_shortcuts::monitor_exit_tests::pending_double_tap(&mut service.gesture);
+            (
+                service.stamp_passive(Effect::Toggle, 0),
+                service.stamp(Effect::Toggle, 0),
+            )
+        };
+        recheck_permission(app, &workspace, || false).unwrap();
+        {
+            let mut service = state.lock().unwrap();
+            assert_eq!(service.gesture.tick(monotonic_millis() + 1000), None);
+            assert!(!service.inner.recovery_available());
+        }
+        recheck_permission(app, &workspace, || true).unwrap();
+        state
+            .lock()
+            .unwrap()
+            .inner
+            .set_monitor(MonitorStatus::Active);
+        dispatch_window_effect(&state, passive, || 0, |_| panic!("stale double tap"));
+        let mut count = 0;
+        dispatch_window_effect(
+            &state,
+            chord,
+            || 0,
+            |_| {
+                count += 1;
+                true
+            },
+        );
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn an_interrupted_check_never_returns_old_active_state_or_asks_while_suspended() {
+        for reason in [Interruption::LoginWindow, Interruption::SecureInput] {
+            let app = tauri::test::mock_app();
+            let app = app.handle();
+            let (state, _directory) = monitored_service(app);
+            let workspace = app.state::<WorkspaceSession>();
+            let result = checked_snapshot(app, || {
+                recheck_permission(app, &workspace, || {
+                    workspace.notification(reason, true);
+                    reconcile(app, &workspace);
+                    true
+                })
+            });
+            assert_eq!(result, Err(ShortcutError::new("unavailable")));
+            let current = checked_snapshot(app, || {
+                recheck_permission(app, &workspace, || panic!("suspended"))
+            })
+            .unwrap();
+            assert_eq!(
+                state.lock().unwrap().inner.monitor_status(),
+                MonitorStatus::Unavailable
+            );
+            assert!(current
+                .bindings
+                .iter()
+                .any(|b| b.status == BindingStatus::MonitorUnavailable));
+        }
+    }
+
+    #[test]
     fn returning_desktop_rechecks_identical_permission_and_persistent_observer_failure() {
-        use crate::launcher_shortcuts::monitor_exit_tests::monitored_service;
         let app = tauri::test::mock_app();
         let app = app.handle();
         let (state, _directory) = monitored_service(app);
@@ -283,17 +496,17 @@ mod tests {
         reconcile(app, &workspace);
         assert_eq!(status(), MonitorStatus::Unavailable);
         assert!(!recovery_degraded(app));
-        recheck_permission(app, &workspace, || panic!("cannot assess while asleep"));
+        recheck_permission(app, &workspace, || panic!("cannot assess while asleep")).unwrap();
         workspace.notification(Interruption::Display, false);
         reconcile(app, &workspace);
         let awake = workspace.snapshot().epoch;
-        recheck_permission(app, &workspace, || false);
+        recheck_permission(app, &workspace, || false).unwrap();
         assert_eq!(status(), MonitorStatus::PermissionRequired);
         assert!(!workspace.snapshot().desktop);
         assert!(workspace.observe_frontmost(awake, Some(false), false, true));
-        recheck_permission(app, &workspace, || false);
+        recheck_permission(app, &workspace, || false).unwrap();
         assert!(recovery_degraded(app));
-        recheck_permission(app, &workspace, || true);
+        recheck_permission(app, &workspace, || true).unwrap();
         assert_eq!(status(), MonitorStatus::Unavailable);
         // A visible repair stays accessible until an eligible rebuild succeeds.
         // Pending recovery supplies no current evidence for an automatic Show.
@@ -308,7 +521,8 @@ mod tests {
         reconcile(app, &workspace);
         recheck_permission(app, &workspace, || {
             panic!("a dead observer cannot be restored by permission")
-        });
+        })
+        .unwrap();
         assert!(workspace.snapshot().desktop);
         assert_eq!(status(), MonitorStatus::ObserverStopped);
         assert!(recovery_degraded(app));

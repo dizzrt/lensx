@@ -190,10 +190,9 @@ mod platform {
         fn LMGetKbdType() -> u8;
     }
 
-    pub fn request_permission() {
-        unsafe {
-            CGRequestListenEventAccess();
-        }
+    pub fn request_permission() -> bool {
+        // Access can change while the blocking operation is being scheduled.
+        unsafe { CGPreflightListenEventAccess() || CGRequestListenEventAccess() }
     }
 
     fn modifier(code: u16) -> Option<(&'static str, u64)> {
@@ -494,18 +493,15 @@ mod platform {
                 if let Some(facts) = context.app.try_state::<ShortcutAdmission>() {
                     facts.set_monitor(false);
                 }
-                let snapshot = if let Ok(mut service) = context.state.lock() {
+                let changed = if let Ok(mut service) = context.state.lock() {
                     let now = macos::monotonic_millis();
                     service.gesture.reset(now);
-                    service
-                        .inner
-                        .set_monitor(MonitorStatus::Unavailable)
-                        .then(|| service.inner.snapshot())
+                    service.inner.set_monitor(MonitorStatus::Unavailable)
                 } else {
-                    None
+                    false
                 };
-                if let Some(snapshot) = snapshot {
-                    publish_monitor_snapshot(&context.app, snapshot);
+                if changed {
+                    publish_monitor_snapshot(&context.app);
                 }
                 return;
             }
@@ -538,6 +534,9 @@ mod platform {
                 service.gesture.reset(macos::monotonic_millis());
                 return;
             }
+            if service.inner.monitor_status() != MonitorStatus::Active {
+                return;
+            }
             let now = unsafe { CGEventGetTimestamp(event) } / 1_000_000;
             service.synchronize_recording(macos::monotonic_millis());
             let confirmed = service.gesture.input(input, now);
@@ -561,7 +560,7 @@ mod platform {
                     service.gesture.reset(now);
                 }
             }
-            let effect = service.stamp(effect, context.workspace_epoch);
+            let effect = service.stamp_passive(effect, context.workspace_epoch);
             drop(service);
             if let Some(lease) = cancelled {
                 emit(
@@ -791,7 +790,11 @@ mod platform {
     }
     impl<R: Runtime> monitor::Recognition for Recognition<'_, R> {
         fn revoke(&mut self) {
-            self.service.inner.admission().set_monitor(false);
+            // A disabled tap can be replaced in this very poll. Retire its
+            // queued gestures even when the final status is Active again.
+            if self.service.inner.monitor_status() == MonitorStatus::Active {
+                self.service.inner.set_monitor(MonitorStatus::Unavailable);
+            }
         }
         fn reset(&mut self) {
             self.service.gesture.reset(self.now);
@@ -799,6 +802,26 @@ mod platform {
         fn seed(&mut self) {
             seed_physical_state(&mut self.service.gesture, self.now);
         }
+    }
+
+    #[test]
+    fn same_poll_replacement_invalidates_queued_double_taps_but_not_chords() {
+        let app = tauri::test::mock_app();
+        let (state, _dir) =
+            crate::launcher_shortcuts::monitor_exit_tests::monitored_service(app.handle());
+        let mut service = state.lock().unwrap();
+        let queued = service.stamp_passive(Effect::Toggle, 0);
+        let chord = service.stamp(Effect::Toggle, 0);
+        let mut recognition = Recognition {
+            service: &mut service,
+            now: 1000,
+        };
+        monitor::Recognition::revoke(&mut recognition);
+        assert!(!service.inner.recovery_available());
+        service.inner.set_monitor(MonitorStatus::Active);
+        assert!(!service.accepts_effect(&queued));
+        assert!(service.accepts_effect(&chord));
+        assert!(service.accepts_effect(&service.stamp_passive(Effect::Toggle, 0)));
     }
 
     pub fn start<R: Runtime>(app: AppHandle<R>, state: State<R>) {
@@ -832,6 +855,7 @@ mod platform {
         let mut wall = SystemTime::now();
         let retry_clock = Instant::now();
         let mut notification_epoch = 0;
+        let mut monitor_generation = 0;
         let mut last_layout_check = Instant::now();
         loop {
             // All currently queued source-stamped input is processed before
@@ -868,6 +892,9 @@ mod platform {
             let observed_epoch = session.epoch;
             let restart_monitor = monitor.backend().context.interrupted
                 || elapsed > Duration::from_millis(500)
+                // A foreground recheck can lose and regain authorization
+                // between polls. Retire that tap and resample before reuse.
+                || monitor_generation != service.inner.monitor_generation()
                 || observed_epoch != notification_epoch;
             let facts = monitor::Facts {
                 permitted,
@@ -885,6 +912,7 @@ mod platform {
             notification_epoch = observed_epoch;
             monitor.backend_mut().context.interrupted = false;
             monitor.backend_mut().context.workspace_epoch = observed_epoch;
+            let previous_status = service.inner.monitor_status();
             let status = monitor.poll(
                 facts,
                 retry_clock.elapsed(),
@@ -898,7 +926,9 @@ mod platform {
             } else {
                 MonitorStatus::Unavailable
             };
-            let changed = service.inner.set_monitor(status);
+            service.inner.set_monitor(status);
+            let changed = previous_status != status;
+            monitor_generation = service.inner.monitor_generation();
             let effect = if drained && status == MonitorStatus::Active {
                 service
                     .gesture
@@ -915,8 +945,7 @@ mod platform {
             } else {
                 Effect::None
             };
-            let snapshot = changed.then(|| service.inner.snapshot());
-            let effect = service.stamp(effect, observed_epoch);
+            let effect = service.stamp_passive(effect, observed_epoch);
             drop(service);
             if last_layout_check.elapsed() >= Duration::from_secs(1) {
                 last_layout_check = Instant::now();
@@ -951,8 +980,8 @@ mod platform {
                     },
                 );
             }
-            if let Some(snapshot) = snapshot {
-                publish_monitor_snapshot(&app, snapshot);
+            if changed {
+                publish_monitor_snapshot(app);
             }
             deliver(&app, effect);
             publish_failures(&app);
@@ -977,7 +1006,12 @@ pub(super) use platform::{current_layout, layout_allows};
 #[path = "workspace_notifications.rs"]
 mod notifications;
 #[cfg(target_os = "macos")]
-pub(super) use notifications::{refresh_session, stop_workspace};
+pub(super) use notifications::{refresh_monitor, refresh_session, stop_workspace};
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn refresh_monitor<R: Runtime>(_app: &AppHandle<R>) -> Result<Snapshot, ShortcutError> {
+    Err(ShortcutError::new("unavailable"))
+}
 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn refresh_session<R: Runtime>(_app: &AppHandle<R>) {}
@@ -1013,7 +1047,9 @@ pub fn layout_allows(_trigger: &Trigger) -> bool {
     true
 }
 #[cfg(not(target_os = "macos"))]
-pub fn request_permission() {}
+pub fn request_permission() -> bool {
+    false
+}
 #[cfg(not(target_os = "macos"))]
 pub fn start<R: Runtime>(app: AppHandle<R>, state: State<R>) {
     std::thread::spawn(move || loop {

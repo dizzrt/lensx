@@ -11,6 +11,8 @@ pub const COMMON_COMMANDS: &[&str] = &[
     "renew_launcher_shortcut_recording",
     "end_launcher_shortcut_recording",
     "request_launcher_shortcut_monitor_permission",
+    "open_launcher_shortcut_monitor_settings",
+    "recheck_launcher_shortcut_monitor",
     "read_launcher_action_collections",
     "record_launcher_action_use",
     "set_launcher_action_pinned",

@@ -315,6 +315,7 @@ pub struct Invocation {
 
 struct PendingInvocation {
     invocation: Invocation,
+    passive: bool,
     deadline: u64,
     shown: bool,
 }
@@ -349,6 +350,7 @@ pub struct ShortcutService<S: Store, R: Registry> {
     targets: BTreeSet<String>,
     generation: u64,
     monitor: MonitorStatus,
+    monitor_generation: u64,
     repair_fault: Option<RepairFault>,
     repair_required: bool,
     repair_generation: u64,
@@ -432,6 +434,7 @@ impl<S: Store, R: Registry> ShortcutService<S, R> {
             targets: BTreeSet::new(),
             generation: 0,
             monitor: MonitorStatus::Unavailable,
+            monitor_generation: 0,
             repair_fault: None,
             repair_required: false,
             repair_generation: 0,
@@ -929,6 +932,19 @@ impl<S: Store, R: Registry> ShortcutService<S, R> {
 
     pub fn set_monitor(&mut self, status: MonitorStatus) -> bool {
         let changed = self.monitor != status;
+        if changed && self.monitor == MonitorStatus::Active {
+            // Losing observation invalidates only passive input. A queued
+            // chord or its pending Host acknowledgement remains independent.
+            self.monitor_generation = self.monitor_generation.wrapping_add(1);
+            let stale = self
+                .pending
+                .iter()
+                .filter_map(|(&id, entry)| entry.passive.then_some(id))
+                .collect::<Vec<_>>();
+            for id in stale {
+                self.delivery_failed(id);
+            }
+        }
         self.monitor = status;
         self.admission.set_monitor(status == MonitorStatus::Active);
         if changed {
@@ -938,6 +954,9 @@ impl<S: Store, R: Registry> ShortcutService<S, R> {
     }
     pub fn monitor_status(&self) -> MonitorStatus {
         self.monitor
+    }
+    pub fn monitor_generation(&self) -> u64 {
+        self.monitor_generation
     }
     pub fn local_availability(&self) -> LocalMonitorAvailability {
         self.local_available.clone()
@@ -1261,6 +1280,7 @@ impl<S: Store, R: Registry> ShortcutService<S, R> {
             invocation_id,
             PendingInvocation {
                 invocation: invocation.clone(),
+                passive: matches!(trigger, Trigger::ModifierDoubleTap { .. }),
                 deadline: now.saturating_add(10_000),
                 shown: false,
             },

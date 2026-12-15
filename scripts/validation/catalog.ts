@@ -266,7 +266,8 @@ const prependWorkspaceBuildPreparation = ({
 
 prependWorkspaceBuildPreparation({
   gateId: 'ci-lensx-typecheck',
-  targetPaths: ['packages/plugin-cli'],
+  // Detached-window tests import the official plugins, which consume the public SDK types.
+  targetPaths: ['packages/plugin-cli', 'packages/plugin-sdk'],
 });
 prependWorkspaceBuildPreparation({
   gateId: 'ci-lensx-test',

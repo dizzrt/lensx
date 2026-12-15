@@ -613,6 +613,24 @@ Double taps require two same-physical-modifier complete presses (200 ms each),
 multi-presses in this window cancel; passive listening does not reserve the
 gesture from other applications or prevent system accessibility behavior.
 
+Show Input Monitoring controls in each affected group, next to the confirmed
+double taps. Keep the reason on each row. A feature-only issue belongs under
+Feature shortcuts. A draft, missing Action or ordinary chord cannot by itself
+justify an authorization prompt. For `permission_required`, offer a permission
+request, a separate link to Input Monitoring settings and a fresh check. For
+`monitor_unavailable`, explain that observation is unavailable and offer a
+check without making a claim about permission.
+
+Share the in-flight operation between groups. Announce progress and results
+even if the status is unchanged. Keep the manual settings path available if
+navigation fails, and explain how to re-add the current app if the switch is
+already on. Preserve save errors and non-recording edits. Recheck silently on
+entry and return, coalescing focus and visibility signals. A newer subscription
+update can supersede an older response even at the same configuration revision.
+Discard late results on unmount. When a focused recovery button disappears,
+return focus to the relevant shortcut without moving focus from another control
+or application.
+
 Chord recording starts with an empty local candidate and previews held modifiers
 and primary keys on keydown/keyup, including partial prefixes. Display state is
 not a persistable trigger. Releasing all keys leaves the last complete valid

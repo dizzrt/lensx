@@ -302,6 +302,54 @@ fn pair(observer: &mut Observer, id: usize, start: u64) {
 }
 
 #[test]
+fn rechecks_preserve_a_healthy_tap_and_brief_revocation_requires_fresh_establishment() {
+    let (log, mut monitor, mut observer) = fixture();
+    for now in [0, 100, 300] {
+        assert_eq!(
+            observer.poll(&mut monitor, ready(), now),
+            MonitorStatus::Active
+        );
+    }
+    assert_eq!(log.borrow().attempts, 1);
+    pair(&mut observer, 1, 320);
+    // Foreground rechecking observed revoked access, then restored access,
+    // before the observer reached its next poll.
+    let interrupted = Facts {
+        interrupted: true,
+        ..ready()
+    };
+    assert_eq!(
+        observer.poll(&mut monitor, interrupted, 660),
+        MonitorStatus::Unavailable
+    );
+    log.borrow().empty();
+    assert_eq!(
+        observer.poll(&mut monitor, ready(), 999),
+        MonitorStatus::Unavailable
+    );
+    assert_eq!(observer.gesture.tick(999), None);
+    monitor.backend_mut().failure = Failure::Tap;
+    assert_eq!(
+        observer.poll(&mut monitor, ready(), 1000),
+        MonitorStatus::EstablishmentFailed
+    );
+    monitor.backend_mut().failure = Failure::None;
+    assert_eq!(
+        observer.poll(&mut monitor, ready(), 1999),
+        MonitorStatus::EstablishmentFailed
+    );
+    assert_eq!(
+        observer.poll(&mut monitor, ready(), 2000),
+        MonitorStatus::Active
+    );
+    assert_eq!(observer.seeds, 2);
+    assert_eq!(observer.gesture.tick(2400), None);
+    pair(&mut observer, 3, 2500);
+    assert_eq!(observer.gesture.tick(3101), Some("cmd"));
+    assert_eq!(observer.gesture.tick(3200), None);
+}
+
+#[test]
 fn empty_owner_drops_context_and_subscriptions_without_native_operations() {
     let (log, monitor, _) = fixture();
     drop(monitor);

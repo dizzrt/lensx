@@ -3,6 +3,7 @@ mod macos;
 pub mod model;
 #[cfg(any(target_os = "macos", test))]
 mod monitor;
+mod monitor_access;
 mod repair;
 mod service;
 
@@ -86,18 +87,10 @@ pub(crate) fn set_local_shortcut_available<R: Runtime>(app: &AppHandle<R>, avail
     if !installation.set(available) {
         return;
     }
-    // Persist the fact before any lock attempt. Publishing may wait off the
-    // native thread; snapshots and admission already observe the new value.
-    let Ok(state) = state(app) else {
-        return;
-    };
+    // Never wait on the shortcut service in the native installation callback.
+    // Snapshots and admission already observe the new fact.
     let app = app.clone();
-    std::thread::spawn(move || {
-        let snapshot = state.lock().ok().map(|service| service.inner.snapshot());
-        if let Some(snapshot) = snapshot {
-            emit(&app, CHANGED, snapshot);
-        }
-    });
+    std::thread::spawn(move || publish_changed(&app));
 }
 
 pub(crate) fn local_recording_input<R: Runtime>(
@@ -135,6 +128,7 @@ struct StampedEffect {
     effect: Effect,
     session: u64,
     input_generation: u64,
+    monitor_generation: Option<u64>,
 }
 
 impl<R: Runtime> DesktopService<R> {
@@ -143,7 +137,24 @@ impl<R: Runtime> DesktopService<R> {
             effect,
             session,
             input_generation: self.inner.admission().input_generation(),
+            monitor_generation: None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn stamp_passive(&self, effect: Effect, session: u64) -> StampedEffect {
+        StampedEffect {
+            monitor_generation: Some(self.inner.monitor_generation()),
+            ..self.stamp(effect, session)
+        }
+    }
+
+    fn accepts_effect(&self, delivery: &StampedEffect) -> bool {
+        self.accepts_input(delivery.session, delivery.input_generation)
+            && delivery.monitor_generation.is_none_or(|generation| {
+                self.inner.monitor_status() == MonitorStatus::Active
+                    && self.inner.monitor_generation() == generation
+            })
     }
 
     fn session_accepts_input(&self) -> bool {
@@ -326,24 +337,27 @@ fn publish_failures<R: Runtime>(app: &AppHandle<R>) {
 fn deliver<R: Runtime>(app: &AppHandle<R>, effect: StampedEffect) {
     match effect.effect {
         Effect::None => {}
-        Effect::Candidate { lease_id, trigger } => {
+        Effect::Candidate {
+            ref lease_id,
+            ref trigger,
+        } => {
             let Some(state) = app.try_state::<State<R>>() else {
                 return;
             };
             let current = state.lock().is_ok_and(|service| {
-                service.accepts_input(effect.session, effect.input_generation)
+                service.accepts_effect(&effect)
                     && service
                         .inner
                         .recording()
-                        .is_some_and(|lease| lease.lease_id == lease_id)
+                        .is_some_and(|lease| lease.lease_id == *lease_id)
             });
             if current {
                 emit(
                     app,
                     RECORDING,
                     RecordingEvent {
-                        lease_id,
-                        trigger: Some(trigger),
+                        lease_id: lease_id.clone(),
+                        trigger: Some(trigger.clone()),
                         cancelled: false,
                     },
                 );
@@ -393,7 +407,7 @@ fn dispatch_window_effect<R: Runtime>(
 ) -> Option<Invocation> {
     let action = {
         let mut service = state.lock().ok()?;
-        if !service.accepts_input(delivery.session, delivery.input_generation) {
+        if !service.accepts_effect(&delivery) {
             if let Effect::Action(ref invocation) = delivery.effect {
                 service.inner.delivery_failed(invocation.invocation_id);
             }
@@ -414,21 +428,25 @@ fn dispatch_window_effect<R: Runtime>(
         }
     };
     let shown = dispatch(action);
-    if let Effect::Action(invocation) = delivery.effect {
+    if let Effect::Action(ref invocation) = delivery.effect {
         let mut service = state.lock().ok()?;
-        if !shown || !service.accepts_input(delivery.session, delivery.input_generation) {
+        if !shown || !service.accepts_effect(&delivery) {
             service.inner.delivery_failed(invocation.invocation_id);
         } else if service.inner.mark_shown(invocation.invocation_id, now())
             && service.inner.host_ready
         {
-            return Some(invocation);
+            return Some(invocation.clone());
         }
     }
     None
 }
 
 fn authorize<R: Runtime>(webview: &Webview<R>) -> Result<(), ShortcutError> {
-    if webview.label() == MAIN_WINDOW_LABEL {
+    authorize_label(webview.label())
+}
+
+fn authorize_label(label: &str) -> Result<(), ShortcutError> {
+    if label == MAIN_WINDOW_LABEL {
         Ok(())
     } else {
         Err(ShortcutError::new("unavailable"))
@@ -460,6 +478,7 @@ pub(crate) fn setup<R: Runtime>(app: &AppHandle<R>) -> Result<(), ShortcutError>
     };
     app.manage(inner.local_availability());
     app.manage(inner.admission());
+    app.manage(monitor_access::Interactions::default());
     let workspace = macos::WorkspaceSession::default();
     app.manage(workspace.clone());
     app.manage(Mutex::new(repair::RepairQueue::default()));
@@ -632,8 +651,32 @@ fn ensure_recovery_visible<R: Runtime>(app: &AppHandle<R>) {
     repair::recheck(app);
 }
 
-fn publish_monitor_snapshot<R: Runtime>(app: &AppHandle<R>, snapshot: Snapshot) {
-    emit(app, CHANGED, snapshot);
+// Configuration revisions do not order runtime status changes. Queue a read,
+// never an already captured snapshot, so a delayed observer cannot overwrite
+// a newer foreground recheck. Main serializes these with configuration writes.
+fn snapshot_publication<R: Runtime>(state: State<R>, send: impl FnOnce(Snapshot)) -> impl FnOnce() {
+    move || {
+        let Ok(service) = state.lock() else { return };
+        if service.stopped || service.workspace.snapshot().epoch != service.workspace_epoch {
+            return;
+        }
+        let current = service.inner.snapshot();
+        drop(service);
+        send(current);
+    }
+}
+
+fn publish_changed<R: Runtime>(app: &AppHandle<R>) {
+    let Ok(state) = state(app) else { return };
+    let main = app.clone();
+    let _ = app.run_on_main_thread(snapshot_publication(state, move |snapshot| {
+        emit(&main, CHANGED, snapshot)
+    }));
+}
+
+#[cfg(target_os = "macos")]
+fn publish_monitor_snapshot<R: Runtime>(app: &AppHandle<R>) {
+    publish_changed(app);
     ensure_recovery_visible(app);
 }
 
@@ -644,14 +687,14 @@ fn finish_observation<R: Runtime>(app: &AppHandle<R>, state: &State<R>) {
     if let Some(admission) = app.try_state::<ShortcutAdmission>() {
         admission.set_monitor(false);
     }
-    let (snapshot, cancelled, stopped) = match state.lock() {
+    let (cancelled, stopped) = match state.lock() {
         Ok(mut service) => {
             service.gesture.reset(macos::monotonic_millis());
             let cancelled = service.inner.end_recording();
             service.inner.set_monitor(MonitorStatus::ObserverStopped);
-            (Some(service.inner.snapshot()), cancelled, service.stopped)
+            (cancelled, service.stopped)
         }
-        Err(_) => (None, None, false),
+        Err(_) => (None, false),
     };
     if let Some(lease) = cancelled {
         emit(
@@ -664,10 +707,8 @@ fn finish_observation<R: Runtime>(app: &AppHandle<R>, state: &State<R>) {
             },
         );
     }
-    if let Some(snapshot) = snapshot {
-        emit(app, CHANGED, snapshot);
-    }
     if !stopped {
+        publish_changed(app);
         // The repair/quit entry must remain accessible even without a snapshot.
         ensure_recovery_visible(app);
     }
@@ -803,16 +844,30 @@ pub fn end_launcher_shortcut_recording(
 }
 
 #[tauri::command]
-pub fn request_launcher_shortcut_monitor_permission(
+pub async fn request_launcher_shortcut_monitor_permission(
     webview: Webview,
     app: AppHandle,
 ) -> Result<Snapshot, ShortcutError> {
     authorize(&webview)?;
-    if !foreground(&app) {
-        return Err(ShortcutError::new("unavailable"));
-    }
-    macos::request_permission();
-    read_launcher_shortcuts(webview, app)
+    monitor_access::request(&app).await
+}
+
+#[tauri::command]
+pub async fn open_launcher_shortcut_monitor_settings(
+    webview: Webview,
+    app: AppHandle,
+) -> Result<monitor_access::SettingsReceipt, ShortcutError> {
+    authorize(&webview)?;
+    monitor_access::open(&app).await
+}
+
+#[tauri::command]
+pub async fn recheck_launcher_shortcut_monitor(
+    webview: Webview,
+    app: AppHandle,
+) -> Result<Snapshot, ShortcutError> {
+    authorize(&webview)?;
+    monitor_access::recheck(&app).await
 }
 
 #[cfg(test)]

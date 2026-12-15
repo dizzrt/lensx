@@ -98,6 +98,26 @@ hook. Keep compiler intermediates in their normal build directories. The public
 plugin CLI still supports its ordinary default output; use explicit `--output`
 for this repository's `.release/` deliveries.
 
+### macOS signing and Input Monitoring
+
+For upgrades distributed to the same users, keep the bundle identifier
+(`com.dizzrt.lensx`) and a signing identity with compatible designated
+requirements across releases. An ad hoc signature can bind macOS privacy
+decisions to a specific build. Users may need to authorize the new copy even
+if the old entry still appears enabled. See
+[Apple's code signing requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements).
+Local builds still use the command above.
+
+If a saved double tap needs permission, open **System Settings → Privacy &
+Security → Input Monitoring** and enable the copy of lensX you run. If its
+switch is already on, quit lensX completely with `Cmd+Q` and reopen it.
+If the issue persists, quit again, remove only the old lensX entry with
+`−`, add the current app with `+` (for example, `/Applications/lensx.app`),
+enable it and restart as prompted. Return to **Settings → Shortcuts** in
+lensX and use **Check again** if the warning remains. The saved bindings
+do not need to be recreated. If monitoring is temporarily unavailable,
+leave any password field and check again before changing permissions.
+
 ## Repository Map
 
 - `src/` — React and TypeScript frontend source.

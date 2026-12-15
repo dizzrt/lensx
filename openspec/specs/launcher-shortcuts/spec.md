@@ -379,3 +379,68 @@ Host MUST preserve a healthy, authorized and still-needed monitor across recogni
 
 - **WHEN** a fault affecting the sole Launcher entry was recorded during an interruption and the user returns to an interactive session with the same monitor status or a stopped observer
 - **THEN** the Host MUST recheck the current entry without waiting for another monitor status change or for the user to press the failed shortcut. A recovered entry leaves a hidden window hidden. A persistent fault MUST make repair and quit accessible.
+
+### Requirement: Input Monitoring requests and settings navigation MUST require separate user actions
+
+The macOS Host MUST distinguish permission requests, opening Input Monitoring settings and silent checks. Only explicit user actions in the visible, focused trusted main window may request permission or open settings. The Host MUST report a confirmed result for the running process or a safe failure. Saving, completing a request or opening settings cannot establish double-tap availability.
+
+#### Scenario: Permission remains unconfirmed after a request
+
+- **WHEN** a user requests access for a saved double tap, the session permits checking, and the running process still lacks authorization after the request, including when no prompt appears
+- **THEN** the Host MUST recheck and return the permission-required state even if neither configuration nor monitoring status changed
+- **THEN** the double tap MUST stay inactive without inferring user denial, automatically retrying the prompt, opening settings or changing system permissions
+
+#### Scenario: The process already has permission when the request starts
+
+- **WHEN** a user acts on an old prompt after the running process gained access
+- **THEN** the Host MUST skip another permission request and report current monitoring status without claiming that a double tap is active before observation is ready
+
+#### Scenario: The user explicitly opens Input Monitoring settings
+
+- **WHEN** the user chooses to open Input Monitoring settings
+- **THEN** the Host MUST attempt only the fixed macOS Input Monitoring destination and distinguish acceptance of the navigation request from failure
+- **THEN** the operation MUST NOT accept a caller-supplied destination, request permission, modify shortcut configuration or mark a binding active
+
+#### Scenario: Reject unauthorized or overlapping system interactions
+
+- **WHEN** a plugin, detached window or background main window attempts either interaction, the relevant binding has been removed, recording is active, or a permission or navigation interaction is already in progress
+- **THEN** the Host MUST prevent unauthorized and duplicate interactions and return a safe result without native objects, input content, paths or underlying errors
+- **THEN** the user MUST be able to retry when eligible
+
+#### Scenario: Automatic checks have no system interaction side effects
+
+- **WHEN** startup, shortcut saving, window activation, observer retry or background checking occurs
+- **THEN** the Host MUST NOT request permission, open settings, reset system authorization or restart the application in response
+
+### Requirement: Double-tap recovery MUST follow current observation eligibility
+
+The macOS Host MUST silently recheck the current process's Input Monitoring authorization and binding status without modifying configuration or its revision. A double tap may become active only with current authorization, an observable session, an operational monitor and an available target. Recovery MUST preserve monitor resource limits, retry intervals and window repair rules.
+
+#### Scenario: An enabled system switch does not establish current access
+
+- **WHEN** the user sees Input Monitoring enabled for lensX but the running process still fails a check in an interactive session on return or explicit retry
+- **THEN** the Host MUST report missing permission for this process regardless of a previous grant, prior receipt or another copy's switch
+- **THEN** affected double taps MUST remain inactive while a registered ordinary Launcher chord stays usable
+
+#### Scenario: Permission is granted but observation is not ready
+
+- **WHEN** authorization is available but establishment fails, a retry is pending, observation is suspended, Secure Input is active or the observer has stopped
+- **THEN** the Host MUST keep double taps inactive without bypassing suspension, duplicating a healthy monitor or retrying early
+- **THEN** a confirmed failure of the sole Launcher double tap MUST preserve repair and quit access. Suspension or pending recovery alone MUST NOT reveal a hidden window or enable a fallback chord
+
+#### Scenario: Multiple Action double taps recover independently
+
+- **WHEN** an ordinary Launcher chord and two distinct Action double taps are saved and monitoring recovers after reauthorization
+- **THEN** the Host MUST publish current per-binding status without another save and keep unavailable targets inactive
+- **THEN** recovery MUST invoke no target and replay no old input. Each fresh valid double tap MUST execute its matching available Action once while the ordinary chord retains Toggle behavior
+
+#### Scenario: The sole Launcher double tap recovers
+
+- **WHEN** the sole Launcher double tap regains authorization and monitoring with no other recovery fault
+- **THEN** normal hiding and activation MUST become available again. The check itself MUST NOT toggle the window. The next complete new double tap MUST toggle it once
+
+#### Scenario: Configuration, authorization or session changes during a check
+
+- **WHEN** a binding changes, permission is revoked or the session is interrupted during a request or recheck
+- **THEN** the Host MUST use current configuration and session facts without restoring stale targets, overwriting a newer configuration or retaining interrupted candidates
+- **THEN** an inconclusive check MUST report failure or limited observation without claiming success

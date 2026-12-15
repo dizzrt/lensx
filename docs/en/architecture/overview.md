@@ -654,6 +654,24 @@ repair. Waiting for an eligible retry or rebuilding successfully preserves the
 hidden window. Registration failure of the selected chord, unresolved Launcher
 migration and uncertain compensation also require repair.
 
+The trusted main Host can request Input Monitoring, open its fixed macOS
+settings pane, or recheck access silently. Request and navigation are separate
+user actions. Both require a visible, focused main window and a relevant saved
+binding outside recording. They cannot take a URL or app path from the caller.
+The Host serializes these interactions without holding the shortcut service
+lock across a prompt or settings launch. Neither plugins nor detached shells
+receive these commands.
+
+A request checks the running process before prompting and returns a fresh
+snapshot even when permission is unchanged. Opening settings confirms only
+that the system accepted the request. A silent recheck leaves macOS permissions
+unchanged. It suspends double taps if access is lost and can report that
+observation is pending. Only the observer can confirm an enabled tap and
+publish active double taps. Loss of monitoring invalidates queued
+double taps independently of ordinary chords. Rechecking neither saves
+configuration nor invokes a target. The existing window repair policy still
+applies if the only Launcher trigger fails.
+
 Shortcut execution, safe hiding and automatic repair have separate checks.
 System or display sleep and an inactive session suspend input. Secure Input
 also interrupts observation, including while typing a password. Interruptions

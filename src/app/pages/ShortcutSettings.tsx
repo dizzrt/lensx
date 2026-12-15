@@ -23,6 +23,7 @@ import {
   type ShortcutWriteOptions,
   shortcutFromKeyEvent,
 } from '../shortcuts';
+import { type MonitorOperation, ShortcutMonitorRecovery, useShortcutMonitoring } from './ShortcutMonitorRecovery';
 
 interface Editor {
   readonly target: string;
@@ -44,7 +45,11 @@ const isFeatureShortcutTarget = (actionId: string) =>
 export const ShortcutSettings = ({ service, actions }: ShortcutSettingsProps) => {
   const { t } = useTranslation();
   const { locale } = useAppLocale();
-  const [snapshot, setSnapshot] = useState<ShortcutSnapshot>();
+  const { snapshot, snapshotRef, snapshotEpoch, acceptSnapshot, run, recovery } = useShortcutMonitoring(service);
+  const bindingStatus = useMemo(
+    () => new Map(snapshot?.bindings.map(({ target, status }) => [target, status])),
+    [snapshot],
+  );
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState(false);
   const [recordingStarting, setRecordingStarting] = useState(false);
@@ -69,29 +74,12 @@ export const ShortcutSettings = ({ service, actions }: ShortcutSettingsProps) =>
   const pendingRef = useRef(false);
   const recordingStartRef = useRef(false);
   const cancelledStartingLeases = useRef(new Set<string>());
-  const snapshotRef = useRef<ShortcutSnapshot | undefined>(undefined);
-  const snapshotEpoch = useRef(0);
   const returnFocus = useRef<HTMLElement | undefined>(undefined);
   const returnFocusId = useRef<string | undefined>(undefined);
   const recordingInput = useRef<ComponentRef<typeof Input>>(null);
   const rowSelects = useRef(new Map<string, { close: () => void }>());
   const closeSelectMenus = useCallback(() => {
     for (const select of rowSelects.current.values()) select.close();
-  }, []);
-
-  const acceptSnapshot = useCallback((value: ShortcutSnapshot, requestEpoch?: number) => {
-    const current = snapshotRef.current;
-    if (
-      current &&
-      (value.configuration.revision < current.configuration.revision ||
-        (value.configuration.revision === current.configuration.revision &&
-          requestEpoch !== undefined &&
-          requestEpoch < snapshotEpoch.current))
-    )
-      return;
-    snapshotRef.current = value;
-    snapshotEpoch.current += 1;
-    setSnapshot(value);
   }, []);
 
   const restoreFocus = useCallback(() => {
@@ -174,7 +162,7 @@ export const ShortcutSettings = ({ service, actions }: ShortcutSettingsProps) =>
           .catch(() => undefined);
       }
     },
-    [acceptSnapshot, service],
+    [acceptSnapshot, service, snapshotEpoch],
   );
 
   useEffect(() => {
@@ -195,7 +183,10 @@ export const ShortcutSettings = ({ service, actions }: ShortcutSettingsProps) =>
         cleanup.push(unlisten);
         const epoch = snapshotEpoch.current;
         const value = await service.read();
-        if (!disposed) acceptSnapshot(value, epoch);
+        if (!disposed) {
+          acceptSnapshot(value, epoch);
+          void run('silent');
+        }
       } catch (error) {
         if (!disposed) reportError(error);
       } finally {
@@ -243,7 +234,17 @@ export const ShortcutSettings = ({ service, actions }: ShortcutSettingsProps) =>
       releaseRecording();
       for (const unlisten of cleanup) unlisten();
     };
-  }, [acceptSnapshot, cancelEditor, pressedKeys, releaseRecording, reportError, service, updatePreview]);
+  }, [
+    acceptSnapshot,
+    cancelEditor,
+    pressedKeys,
+    releaseRecording,
+    reportError,
+    run,
+    service,
+    snapshotEpoch,
+    updatePreview,
+  ]);
 
   useEffect(() => {
     if (!editor?.recording && !recordingStarting) return;
@@ -519,7 +520,7 @@ export const ShortcutSettings = ({ service, actions }: ShortcutSettingsProps) =>
     if (target && !fixed && isFeatureShortcutTarget(target) && !options.some(({ value }) => value === target)) {
       options.unshift({ value: target, label: targetName(target), showTick: false, disabled: false });
     }
-    const status = snapshot?.bindings.find((binding) => binding.target === target)?.status;
+    const status = target ? bindingStatus.get(target) : undefined;
     return (
       <li key={rowId} className="shortcut-binding" aria-label={t('settings.shortcuts.editor', { target: name })}>
         <div className={fixed ? 'shortcut-launcher-columns' : 'shortcut-action-columns'}>
@@ -814,9 +815,14 @@ export const ShortcutSettings = ({ service, actions }: ShortcutSettingsProps) =>
     // is still being reviewed. Keep that editor reachable until save or cancel.
     visibleActionBindings.push([editor.originalTarget, null]);
   }
-  const permissionRequired = snapshot?.bindings.some(
-    ({ status }) => status === 'permission_required' || status === 'monitor_unavailable',
-  );
+  const monitorProps = {
+    recovery,
+    disabled: pending || recordingStarting || !!editor?.recording,
+    onAction: (operation: MonitorOperation) => {
+      setFeedback((previous) => (previous === 'saved' ? undefined : previous));
+      void run(operation);
+    },
+  };
 
   return (
     <section
@@ -863,7 +869,10 @@ export const ShortcutSettings = ({ service, actions }: ShortcutSettingsProps) =>
               void service
                 .read()
                 .then((value) => {
-                  if (alive.current) acceptSnapshot(value, epoch);
+                  if (alive.current) {
+                    acceptSnapshot(value, epoch);
+                    void run('silent');
+                  }
                 })
                 .catch((error: unknown) => {
                   if (alive.current) reportError(error, epoch);
@@ -881,27 +890,7 @@ export const ShortcutSettings = ({ service, actions }: ShortcutSettingsProps) =>
             <ul className="shortcut-bindings flex flex-col gap-2" aria-label={t('settings.shortcuts.launcherBindings')}>
               {renderShortcutRow('launcher', snapshot.launcher_migration ? null : snapshot.configuration.launcher)}
             </ul>
-            {permissionRequired ? (
-              <div className="flex flex-col items-start gap-2">
-                <Typography.Text>{t('settings.shortcuts.permissionDescription')}</Typography.Text>
-                <Button
-                  disabled={pending}
-                  onClick={() => {
-                    const epoch = snapshotEpoch.current;
-                    void service
-                      .requestMonitorPermission()
-                      .then((value) => {
-                        if (alive.current) acceptSnapshot(value, epoch);
-                      })
-                      .catch((error: unknown) => {
-                        if (alive.current) reportError(error, epoch);
-                      });
-                  }}
-                >
-                  {t('settings.shortcuts.permission')}
-                </Button>
-              </div>
-            ) : null}
+            <ShortcutMonitorRecovery launcher {...monitorProps} />
             <Button
               id="shortcut-reset"
               className="self-end"
@@ -952,6 +941,7 @@ export const ShortcutSettings = ({ service, actions }: ShortcutSettingsProps) =>
             {visibleActionBindings.map(([target, trigger], index) => renderShortcutRow(target, trigger, index + 1))}
             {editor?.draft ? renderShortcutRow(undefined, null, visibleActionBindings.length + 1) : null}
           </ul>
+          <ShortcutMonitorRecovery {...monitorProps} />
           {!availableActions.length ? (
             <Typography.Text type="tertiary">{t('settings.shortcuts.noActions')}</Typography.Text>
           ) : null}

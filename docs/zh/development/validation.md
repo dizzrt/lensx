@@ -244,7 +244,8 @@ CLI consumer 与兼容 fixture 覆盖维护中的 6.5 和 8.1 行为，不启动
 
 `ci-lensx-frontend` 负责 clean-checkout workspace preparation：它推导公共 package 的
 传递构建闭包，在 consumer 前按拓扑顺序构建依赖，并对 frontend 阶段间完全相同的 step
-去重；其中 Contract 必须早于 CLI 构建。验证不得依赖残留 `dist`、workflow-only
+去重。其中 Contract 必须早于 CLI 和 SDK 构建，检查分离窗口测试时必须已有 SDK 公共类型。
+验证不得依赖残留 `dist`、workflow-only
 preparation、源码 alias 或递归 package build；阶段专用环境语义会让其他方面相似的 step
 保持独立。
 
@@ -423,6 +424,12 @@ Semi 设置测试、Rust 事务/注册、录制与手势测试，并复用 `laun
 保留键与去重（含不可用目标）。虚拟时间与 fake 原生/存储 adapter 覆盖完整双击、多击取消、部分
 失败、不确定提交、补偿、恢复降级和 lease 到期。Session/SDK 测试覆盖 32 项初始准入、64 项初始化
 合并、重试/终止边界和可选回调异常隔离。
+
+快捷键测试注入权限检查、申请结果和设置跳转回执，覆盖授权结果不变、获权后监听尚未就绪、
+输入排队期间失权以及普通组合键独立交付。设置页测试覆盖按组提供的操作、重试指引、键盘焦点、
+重复点击、返回页面和相同修订号下的迟到响应。运行 `pnpm run gate -- plugin-detached-windows`
+验证命令清单和主窗口独占权限。这些检查不能证明 macOS 最终打开的设置位置、是否弹窗或
+已签名应用升级后能否沿用授权。
 
 同一 Gate 通过 `cargo test ... launcher_shortcuts` 发现生产被动监听资源所有者及状态转换测试。
 fake 后端分别跟踪系统注册、tap/source 引用和 source 附加状态，释放引用不能掩盖遗漏的

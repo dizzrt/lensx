@@ -45,9 +45,10 @@ lifecycle 语义。
 
 `ci-lensx-frontend` Gate 会在第一个 consumer 运行前准备公共 workspace package 输出。
 它发现 workspace member，推导完整的传递构建闭包并按拓扑顺序构建，其中
-`@lensx/plugin-contract` 必须早于 `@lensx/plugin-cli`。typecheck 与 test 阶段共享且
-完全相同的 Contract/CLI preparation 在一次 Gate invocation 中只执行一次；具有阶段专用
-环境语义的模板 build 仍保持独立。
+`@lensx/plugin-contract` 必须早于 `@lensx/plugin-cli` 和 `@lensx/plugin-sdk`。分离窗口测试
+导入的官方插件代码使用 SDK 公共类型，因此必须在检查测试类型前构建 SDK。类型检查与测试阶段
+共享的相同 Contract、CLI 和 SDK 准备步骤在一次 Gate 调用中只执行一次。具有阶段专用
+环境语义的模板构建仍保持独立。
 
 该 preparation 由 Gate registry 统一负责，因此 GitHub Actions 与本地复现使用同一入口。
 它不信任预先存在的 `dist`，也不得由 workflow-only prebuild、源码 alias 或 package

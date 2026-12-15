@@ -143,14 +143,18 @@ describe('validation Gate governance', () => {
     }
   });
 
-  test('prepares the CLI transitive workspace dependency before LensX type checking', () => {
+  test('prepares CLI and SDK exports before checking the app and its official-plugin tests', () => {
     const descriptions = planGates(validationRegistry, ['ci-lensx-typecheck']).steps.map((step) => step.description);
     const contractBuild = 'pnpm --dir packages/plugin-contract run build';
     const cliBuild = 'pnpm --dir packages/plugin-cli run build';
+    const sdkBuild = 'pnpm --dir packages/plugin-sdk run build';
 
     expect(descriptions.filter((description) => description === contractBuild)).toHaveLength(1);
     expect(descriptions.filter((description) => description === cliBuild)).toHaveLength(1);
+    expect(descriptions.filter((description) => description === sdkBuild)).toHaveLength(1);
     expect(descriptions.indexOf(contractBuild)).toBeLessThan(descriptions.indexOf(cliBuild));
+    expect(descriptions.indexOf(contractBuild)).toBeLessThan(descriptions.indexOf(sdkBuild));
+    expect(descriptions.indexOf(sdkBuild)).toBeLessThan(descriptions.indexOf('tsc --noEmit -p tests/tsconfig.json'));
     expect(descriptions.indexOf(cliBuild)).toBeLessThan(descriptions.indexOf('tsc --noEmit'));
   });
 
@@ -158,9 +162,12 @@ describe('validation Gate governance', () => {
     const descriptions = planGates(validationRegistry, ['ci-lensx-frontend']).steps.map((step) => step.description);
     const contractBuild = 'pnpm --dir packages/plugin-contract run build';
     const cliBuild = 'pnpm --dir packages/plugin-cli run build';
+    const sdkBuild = 'pnpm --dir packages/plugin-sdk run build';
 
     expect(descriptions.filter((description) => description === contractBuild)).toHaveLength(1);
     expect(descriptions.filter((description) => description === cliBuild)).toHaveLength(1);
+    expect(descriptions.filter((description) => description === sdkBuild)).toHaveLength(1);
+    expect(descriptions.indexOf(sdkBuild)).toBeLessThan(descriptions.indexOf('tsc --noEmit -p tests/tsconfig.json'));
     expect(descriptions.indexOf(contractBuild)).toBeLessThan(descriptions.indexOf(cliBuild));
     expect(descriptions.indexOf(cliBuild)).toBeLessThan(descriptions.indexOf('tsc --noEmit'));
 

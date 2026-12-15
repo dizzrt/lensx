@@ -55,7 +55,7 @@ pub(super) fn monitored_service<R: Runtime>(
     (state, directory)
 }
 
-fn pending_double_tap(gesture: &mut gesture::Gesture) {
+pub(super) fn pending_double_tap(gesture: &mut gesture::Gesture) {
     for (at, down) in [(0, true), (100, false), (200, true), (300, false)] {
         let input = if down {
             gesture::Input::ModifierDown {

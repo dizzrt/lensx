@@ -1,5 +1,5 @@
 import { describe, expect, rs, test } from '@rstest/core';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import validRegistrationCases from '../fixtures/plugin-registration-contract/valid/cases.json';
 import App from '../src/App';
 import { AppProviders } from '../src/app/AppProviders';
@@ -14,6 +14,12 @@ import type { PluginManagementService, PluginManagementViewModel } from '../src/
 import { inertPluginManagementService } from '../src/app/plugins/management';
 import { parsePluginRegistrationDetailResponse } from '../src/app/plugins/registration';
 import { type AppPreferences, type AppPreferencesClient, AppPreferencesError } from '../src/app/preferences';
+import {
+  defaultShortcutConfiguration,
+  type ShortcutService,
+  type ShortcutSnapshot,
+  unavailableShortcutService,
+} from '../src/app/shortcuts';
 
 const inertActivationSource = {
   subscribe: async () => () => undefined,
@@ -129,11 +135,13 @@ const createNavigationService = () =>
 const renderSettingsApp = ({
   managementService = inertPluginManagementService,
   preferencesClient,
+  shortcutsService,
   initialLocale = 'en-US',
   initialThemeMode = 'light',
 }: {
   managementService?: PluginManagementService;
   preferencesClient: AppPreferencesClient;
+  shortcutsService?: ShortcutService;
   initialLocale?: 'en-US' | 'zh-CN';
   initialThemeMode?: 'light' | 'dark';
 }) => {
@@ -151,6 +159,7 @@ const renderSettingsApp = ({
         }}
         navigationService={navigationService}
         preferencesClient={preferencesClient}
+        shortcutsService={shortcutsService}
         pluginManagementService={managementService}
       />
     </AppProviders>,
@@ -193,6 +202,74 @@ const selectPreferenceOption = async (comboboxName: string, optionName: string) 
 };
 
 describe('Host settings surface', () => {
+  test('rechecks on re-entry and ignores stale monitoring results after leaving Shortcuts', async () => {
+    const initial: ShortcutSnapshot = {
+      configuration: {
+        ...defaultShortcutConfiguration(),
+        launcher: { kind: 'modifier_double_tap', modifier: 'cmd' },
+      },
+      bindings: [
+        { target: 'launcher', status: 'permission_required' },
+        { target: 'detach', status: 'active' },
+      ],
+      recovery_degraded: true,
+      diagnostics: [],
+    };
+    let current = initial;
+    const unsubscribe = rs.fn();
+    const shortcutsService: ShortcutService = {
+      ...unavailableShortcutService,
+      read: rs.fn(async () => current),
+      recheckMonitor: rs.fn(async () => current),
+      subscribe: rs.fn(async () => unsubscribe),
+      requestMonitorPermission: rs.fn(async () => current),
+      openMonitorSettings: rs.fn(async () => undefined),
+    };
+    renderSettingsApp({
+      shortcutsService,
+      preferencesClient: {
+        read: async () => ({ theme_mode: 'light', locale: 'en-US' }),
+        write: async (value) => value,
+      },
+    });
+    await openSettingsWithKeyboard();
+    const shortcuts = screen.getByRole('menuitem', { name: 'Shortcuts' });
+    fireEvent.click(shortcuts);
+    await screen.findByRole('button', { name: 'Allow input monitoring' });
+    await waitFor(() => expect(shortcutsService.recheckMonitor).toHaveBeenCalledTimes(1));
+    let resolveOld: (value: ShortcutSnapshot) => void;
+    rs.mocked(shortcutsService.recheckMonitor).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveOld = resolve;
+      }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    await waitFor(() => expect(shortcutsService.recheckMonitor).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Preferences' }));
+    await waitFor(() => expect(unsubscribe).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      fireEvent(window, new Event('focus'));
+    });
+    expect(shortcutsService.recheckMonitor).toHaveBeenCalledTimes(2);
+    current = {
+      ...initial,
+      bindings: initial.bindings.map(({ target }) => ({ target, status: 'active' })),
+      recovery_degraded: false,
+    };
+    fireEvent.click(shortcuts);
+    await waitFor(() => expect(shortcutsService.recheckMonitor).toHaveBeenCalledTimes(3));
+    await act(async () => resolveOld(initial));
+    expect(shortcutsService.read).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('button', { name: 'Allow input monitoring' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/The launcher shortcut is unavailable/)).not.toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Modifier key for Open lensX' })).toHaveTextContent('Cmd');
+    expect(shortcutsService.subscribe).toHaveBeenCalledTimes(2);
+    expect(shortcutsService.requestMonitorPermission).not.toHaveBeenCalled();
+    expect(shortcutsService.openMonitorSettings).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Close settings and return home' }));
+    await waitFor(() => expect(unsubscribe).toHaveBeenCalledTimes(2));
+  });
+
   test('searches and executes the localized Host Action into the trusted single-window page', async () => {
     const preferencesClient: AppPreferencesClient = {
       read: async () => ({ theme_mode: 'light', locale: 'en-US' }),

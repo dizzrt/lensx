@@ -126,6 +126,13 @@ export const createDesktopShortcutService = (
       }),
     requestMonitorPermission: async () =>
       parseShortcutSnapshot(await call('request_launcher_shortcut_monitor_permission')),
+    openMonitorSettings: async () => {
+      const result = await call('open_launcher_shortcut_monitor_settings');
+      if (!object(result) || Object.keys(result).length !== 1 || result.opened !== true) {
+        throw new ShortcutError('invalid_response');
+      }
+    },
+    recheckMonitor: async () => parseShortcutSnapshot(await call('recheck_launcher_shortcut_monitor')),
     updateTargets: async (actionIds) =>
       parseShortcutSnapshot(await call('update_launcher_shortcut_targets', { actionIds })),
   } satisfies ShortcutService);
@@ -151,6 +158,12 @@ export const unavailableShortcutService: ShortcutService = {
   endRecording: async () => undefined,
   subscribeRecording: async () => () => undefined,
   requestMonitorPermission: async () => {
+    throw new ShortcutError('unavailable');
+  },
+  openMonitorSettings: async () => {
+    throw new ShortcutError('unavailable');
+  },
+  recheckMonitor: async () => {
     throw new ShortcutError('unavailable');
   },
   updateTargets: async () => {

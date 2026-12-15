@@ -290,7 +290,8 @@ Both workflows are reproduced locally with the same commands. They do not publis
 `ci-lensx-frontend` owns clean-checkout workspace preparation: it derives the
 transitive public package build closure, builds dependencies in topological
 order before consumers, and de-duplicates identical steps across frontend
-stages. In particular, Contract is built before CLI. Validation must not rely on
+stages. Contract precedes both CLI and SDK, and the public SDK types must be
+available when checking the detached-window tests. Validation must not rely on
 residual `dist`, workflow-only preparation, source aliases, or recursive package
 builds; stage-specific environment semantics keep otherwise similar steps
 distinct.
@@ -486,6 +487,16 @@ fake native/storage adapters cover complete double taps, multi-press cancellatio
 partial failures, uncertain commits, compensation, recovery degradation and lease
 expiry. Session/SDK tests cover 32-item initial admission, 64-item initialization
 merge, retry/terminal boundaries and optional callback isolation.
+
+The shortcut tests inject permission checks, request results and settings
+navigation receipts. They cover an unchanged permission result, a grant before
+the monitor is ready, loss of access while input is queued, and independent
+delivery of ordinary chords. Settings tests cover group-specific actions,
+retry guidance, keyboard focus, duplicate clicks, returning to the page and
+late replies at the same revision. Run `pnpm run gate -- plugin-detached-windows`
+for command inventory and main-only permission coverage. These checks do not
+establish where macOS opens System Settings, whether it prompts, or whether
+authorization survives a signed app upgrade.
 
 The same Gate discovers the production passive-monitor resource owner and
 transition tests through `cargo test ... launcher_shortcuts`. Its fake backend

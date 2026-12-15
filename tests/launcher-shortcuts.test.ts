@@ -10,6 +10,7 @@ import {
   replaceShortcut,
   ShortcutError,
   shortcutFromKeyEvent,
+  unavailableShortcutService,
 } from '../src/app/shortcuts';
 import policy from '../src/app/shortcuts/policy.json';
 import sharedConfigurations from './fixtures/launcher-shortcuts/configurations.json';
@@ -27,6 +28,55 @@ const snapshot = () => ({
 });
 
 describe('shortcut policy and typed desktop boundary', () => {
+  test('keeps permission, fixed settings navigation and silent checks separate and argument-free', async () => {
+    const initial = snapshot();
+    const configuration = {
+      ...initial.configuration,
+      actions: { 'dev.example.open': { kind: 'modifier_double_tap', modifier: 'ctrl' } },
+    };
+    const result = (status: string) => ({
+      ...initial,
+      configuration,
+      bindings: [...initial.bindings, { target: 'dev.example.open', status }],
+    });
+    const invoke = rs.fn(async (command: string) => {
+      if (command === 'open_launcher_shortcut_monitor_settings') return { opened: true };
+      return result(command === 'recheck_launcher_shortcut_monitor' ? 'active' : 'permission_required');
+    });
+    const service = createDesktopShortcutService(invoke);
+    await expect(service.requestMonitorPermission()).resolves.toEqual(result('permission_required'));
+    await expect(service.openMonitorSettings()).resolves.toBeUndefined();
+    await expect(service.recheckMonitor()).resolves.toEqual(result('active'));
+    expect(invoke.mock.calls).toEqual([
+      ['request_launcher_shortcut_monitor_permission', undefined],
+      ['open_launcher_shortcut_monitor_settings', undefined],
+      ['recheck_launcher_shortcut_monitor', undefined],
+    ]);
+  });
+
+  test('rejects malformed monitoring replies without interpreting them as grants', async () => {
+    for (const receipt of [null, true, {}, { opened: false }, { opened: 'true' }, { opened: true, path: '/private' }]) {
+      const service = createDesktopShortcutService(async () => receipt);
+      await expect(service.openMonitorSettings()).rejects.toMatchObject({ code: 'invalid_response' });
+    }
+    const service = createDesktopShortcutService(async () => ({ ...snapshot(), bindings: [] }));
+    await expect(service.recheckMonitor()).rejects.toMatchObject({ code: 'invalid_response' });
+    await expect(service.requestMonitorPermission()).rejects.toMatchObject({ code: 'invalid_response' });
+  });
+
+  test('reports only safe failures for monitoring operations, including unavailable desktop services', async () => {
+    const service = createDesktopShortcutService(async () => {
+      throw { code: 'open_failed', message: '/private/path', raw: '/private/path' };
+    });
+    for (const method of ['requestMonitorPermission', 'openMonitorSettings', 'recheckMonitor'] as const) {
+      await expect(service[method]()).rejects.toMatchObject({
+        code: 'unavailable',
+        message: 'Shortcut operation could not be completed.',
+      });
+      await expect(unavailableShortcutService[method]()).rejects.toMatchObject({ code: 'unavailable' });
+    }
+  });
+
   test('tracks transient chord presses without turning partial display into a saved trigger', () => {
     const preview = createShortcutRecordingPreview();
     const base = { key: 'Control', code: 'ControlLeft', ctrlKey: true, metaKey: false, shiftKey: false, altKey: false };

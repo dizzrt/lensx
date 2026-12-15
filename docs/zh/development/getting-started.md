@@ -90,6 +90,20 @@ node packages/plugin-cli/bin/lensx-plugin.mjs pack --project plugins/translation
 刚生成的插件构建。编译中间产物保留在常规构建目录。公共插件 CLI 仍支持其普通默认
 输出；本仓库交付时通过显式 `--output` 指向 `.release/`。
 
+### macOS 签名与输入监控
+
+向同一批用户交付升级版本时，保持 Bundle ID（`com.dizzrt.lensx`）不变，并使用跨版本
+指定要求（designated requirements）兼容的签名身份。Ad Hoc 签名可能使 macOS 的隐私授权
+只适用于特定构建。即使旧条目仍显示开启，用户也可能需要为新副本重新授权。参见
+[Apple 的代码签名要求](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)。
+本地构建仍使用上面的命令。
+
+已保存的双击提示需要授权时，打开**系统设置 → 隐私与安全 → 输入监控**，为实际运行的
+lensX 开启权限。如果开关已经打开，先用 `Cmd+Q` 完全退出 lensX 并重开。仍无效时再次退出，
+用 `−` 仅移除旧的 lensX 条目，用 `+` 添加当前使用的应用（例如 `/Applications/lensx.app`），
+开启权限并按系统提示重启应用。返回 lensX 的**设置 → 快捷键**，若警告仍在，点击**重新检查**。
+无需重新创建绑定。如果提示输入监听暂时不可用，先离开密码输入框并重新检查，再考虑是否需要更改权限。
+
 ## 仓库目录
 
 - `src/` — React 和 TypeScript 前端源码。

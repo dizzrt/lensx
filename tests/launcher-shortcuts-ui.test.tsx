@@ -77,6 +77,8 @@ const makeService = (initial?: ShortcutSnapshot) => {
       };
     },
     requestMonitorPermission: rs.fn(async () => snapshot),
+    openMonitorSettings: rs.fn(async () => undefined),
+    recheckMonitor: rs.fn(async () => snapshot),
     updateTargets: rs.fn(async () => snapshot),
   };
   return {
@@ -166,6 +168,16 @@ const editRecovery = async () => {
 const recordChord = (input: HTMLElement) =>
   fireEvent.keyDown(input, { key: 'k', code: 'KeyK', metaKey: true, shiftKey: true });
 
+const pendingResponse = <T = ShortcutSnapshot>() => {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((onSuccess, onFailure) => {
+    resolve = onSuccess;
+    reject = onFailure;
+  });
+  return { promise, resolve, reject };
+};
+
 describe('shortcut settings with real Semi controls', () => {
   for (const locale of ['en-US', 'zh-CN'] as const)
     for (const theme of ['light', 'dark'] as const) {
@@ -182,6 +194,8 @@ describe('shortcut settings with real Semi controls', () => {
           }),
         ).not.toBeInTheDocument();
         expect(service.requestMonitorPermission).not.toHaveBeenCalled();
+        expect(service.recheckMonitor).not.toHaveBeenCalled();
+        expect(service.openMonitorSettings).not.toHaveBeenCalled();
         expect(document.body.getAttribute('theme-mode')).toBe(theme === 'dark' ? 'dark' : null);
         const region = screen.getByRole('region', { name: locale === 'en-US' ? 'Shortcuts' : '快捷键' });
         const expectedHeadings =
@@ -255,6 +269,8 @@ describe('shortcut settings with real Semi controls', () => {
           }),
         ).toBeInTheDocument();
         expectNoInstructions();
+        expect(screen.queryByRole('button', { name: /Check again|重新检查/ })).not.toBeInTheDocument();
+        expect(service.recheckMonitor).not.toHaveBeenCalled();
       });
     }
   test('records a combination, ignores IME, saves only confirmed data and releases lease', async () => {
@@ -472,14 +488,10 @@ describe('shortcut settings with real Semi controls', () => {
       diagnostics: [],
     };
     const { service, publish } = await setup({ initial });
-    let resolvePermission: ((value: ShortcutSnapshot) => void) | undefined;
-    rs.mocked(service.requestMonitorPermission).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolvePermission = resolve;
-        }),
-    );
+    const first = pendingResponse();
+    rs.mocked(service.requestMonitorPermission).mockReturnValueOnce(first.promise);
     fireEvent.click(screen.getByRole('button', { name: 'Allow input monitoring' }));
+    expect(service.requestMonitorPermission).toHaveBeenCalledTimes(1);
     const newer: ShortcutSnapshot = {
       ...initial,
       configuration: {
@@ -487,23 +499,16 @@ describe('shortcut settings with real Semi controls', () => {
         revision: 2,
         actions: { 'dev.example.open': { kind: 'chord', modifiers: ['ctrl'], key: 'KeyJ' } },
       },
-      bindings: [
-        { target: 'detach', status: 'active' },
-        ...initial.bindings,
-        { target: action.action_id, status: 'active' },
-      ],
+      bindings: [...initial.bindings, { target: action.action_id, status: 'active' }],
     };
     act(() => publish(newer));
-    await act(async () => resolvePermission?.(initial));
+    await act(async () => first.resolve(initial));
     expect(screen.getByText('Ctrl + J')).toBeInTheDocument();
     expect(screen.queryByText('Ctrl + Shift + Space')).not.toBeInTheDocument();
-    rs.mocked(service.requestMonitorPermission).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolvePermission = resolve;
-        }),
-    );
+    const second = pendingResponse();
+    rs.mocked(service.requestMonitorPermission).mockReturnValueOnce(second.promise);
     fireEvent.click(screen.getByRole('button', { name: 'Allow input monitoring' }));
+    expect(service.requestMonitorPermission).toHaveBeenCalledTimes(2);
     act(() =>
       publish({
         ...newer,
@@ -511,7 +516,7 @@ describe('shortcut settings with real Semi controls', () => {
         bindings: newer.bindings.map((entry) => ({ ...entry, status: 'active' })),
       }),
     );
-    await act(async () => resolvePermission?.(newer));
+    await act(async () => second.resolve(newer));
     expect(screen.queryByText('Saved · permission required')).not.toBeInTheDocument();
   });
   test('can begin another recording after cancelling an unresolved acquisition', async () => {
@@ -615,10 +620,392 @@ describe('shortcut settings with real Semi controls', () => {
         expect(screen.getByText(/The launcher shortcut is unavailable|唤出快捷键暂不可用/)).toBeInTheDocument();
         fireEvent.click(screen.getByRole('button', { name: /Allow input monitoring|允许输入监听/ }));
         await waitFor(() => expect(service.requestMonitorPermission).toHaveBeenCalledTimes(1));
+        const zh = locale === 'zh-CN';
+        const result = await screen.findByText(
+          zh ? /当前 lensX 仍未获得输入监控权限/ : /lensX still needs Input Monitoring permission/,
+        );
+        expect(result.closest('[role="status"]')).toHaveAttribute('aria-live', 'polite');
+        const group = screen.getByRole('region', { name: zh ? '系统快捷键' : 'System shortcuts' });
+        expect(group).toHaveTextContent(
+          zh ? /系统设置.*隐私与安全.*输入监控/ : /System Settings.*Privacy & Security.*Input Monitoring/,
+        );
+        expect(group).toHaveTextContent(zh ? /退出.*重.*移除.*添加/ : /quit.*reopen.*remove.*add/i);
+        expect(
+          within(group).getByRole('button', { name: zh ? '打开输入监控设置' : 'Open Input Monitoring settings' }),
+        ).toBeEnabled();
+        expect(within(group).getByRole('button', { name: zh ? '重新检查' : 'Check again' })).toBeEnabled();
+        expect(service.openMonitorSettings).not.toHaveBeenCalled();
         expect(document.body.textContent).not.toContain('compensation_failed');
         expect(screen.getAllByRole('combobox', { name: /Modifier key|修饰键/ })).toHaveLength(2);
       });
     }
+});
+
+describe('double-tap monitoring recovery', () => {
+  const actions = [action, otherAction];
+  const featureSnapshot = (
+    status: 'permission_required' | 'monitor_unavailable' | 'active' | 'target_unavailable' = 'permission_required',
+  ): ShortcutSnapshot => ({
+    configuration: {
+      ...defaultShortcutConfiguration(),
+      actions: {
+        [action.action_id]: { kind: 'modifier_double_tap', modifier: 'cmd' },
+        [otherAction.action_id]: { kind: 'modifier_double_tap', modifier: 'ctrl' },
+      },
+    },
+    bindings: [
+      { target: 'launcher', status: 'active' },
+      { target: 'detach', status: 'active' },
+      ...actions.map(({ action_id: target }) => ({ target, status })),
+    ],
+    recovery_degraded: false,
+    diagnostics: [],
+  });
+  const allow = 'Allow input monitoring';
+  const open = 'Open Input Monitoring settings';
+  const check = 'Check again';
+  const features = () => screen.getByRole('region', { name: 'Feature shortcuts' });
+  const button = (name: string) => within(features()).getByRole('button', { name });
+  const result = () => within(features()).getByRole('status');
+  const start = async (initial = featureSnapshot()) => {
+    const view = await setup({ initial, actions });
+    await waitFor(() => expect(view.service.recheckMonitor).toHaveBeenCalledTimes(1));
+    return view;
+  };
+
+  test('places one shared repair entry next to the affected features only', async () => {
+    const { service, write } = await start();
+    expect(screen.getByText('Ctrl + Shift + Space')).toBeInTheDocument();
+    expect(modifierFor('Example')).toHaveTextContent('Cmd');
+    expect(modifierFor('Other tool')).toHaveTextContent('Ctrl');
+    for (const name of ['Example', 'Other tool']) {
+      const row = screen.getByRole('listitem', { name: `Shortcut for ${name}` });
+      expect(row).toHaveTextContent('Saved · permission required');
+    }
+    for (const name of [allow, open, check]) {
+      expect(screen.getByRole('button', { name })).toBe(button(name));
+    }
+    expect(service.requestMonitorPermission).not.toHaveBeenCalled();
+    expect(service.openMonitorSettings).not.toHaveBeenCalled();
+    fireEvent.click(button(check));
+    await waitFor(() => expect(result()).toHaveTextContent('lensX still needs Input Monitoring permission.'));
+    expect(service.recheckMonitor).toHaveBeenCalledTimes(2);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  test('shares one pending permission request across both groups without duplicating side effects', async () => {
+    const initial = featureSnapshot();
+    const bothGroups: ShortcutSnapshot = {
+      ...initial,
+      configuration: { ...initial.configuration, launcher: { kind: 'modifier_double_tap', modifier: 'option' } },
+      bindings: initial.bindings.map((entry) =>
+        entry.target === 'launcher' ? { ...entry, status: 'permission_required' } : entry,
+      ),
+      recovery_degraded: true,
+    };
+    const { service } = await start(bothGroups);
+    const request = pendingResponse();
+    rs.mocked(service.requestMonitorPermission).mockReturnValueOnce(request.promise);
+    const system = within(screen.getByRole('region', { name: 'System shortcuts' }));
+    expect(system.getByText(/The launcher shortcut is unavailable/)).toBeInTheDocument();
+    for (const name of [allow, open, check]) {
+      expect(system.getByRole('button', { name })).toHaveAccessibleDescription('System shortcuts');
+      expect(button(name)).toHaveAccessibleDescription('Feature shortcuts');
+    }
+    fireEvent.click(system.getByRole('button', { name: allow }));
+    expect(system.getByText('Requesting permission…')).toBeInTheDocument();
+    expect(result()).toHaveTextContent('Requesting permission…');
+    for (const name of [allow, open, check]) {
+      expect(button(name)).toBeDisabled();
+      fireEvent.click(button(name));
+    }
+    expect(service.requestMonitorPermission).toHaveBeenCalledTimes(1);
+    expect(service.openMonitorSettings).not.toHaveBeenCalled();
+    expect(service.recheckMonitor).toHaveBeenCalledTimes(1);
+    await act(async () => request.resolve(bothGroups));
+    expect(button(allow)).toBeEnabled();
+    expect(system.getByRole('button', { name: allow })).toBeEnabled();
+  });
+
+  test('replaces an obsolete save confirmation with the unchanged permission result', async () => {
+    const { write, service } = await start();
+    const saved = featureSnapshot();
+    const confirmed: ShortcutSnapshot = {
+      ...saved,
+      configuration: {
+        ...saved.configuration,
+        revision: 1,
+        actions: {
+          ...saved.configuration.actions,
+          [action.action_id]: { kind: 'modifier_double_tap', modifier: 'option' },
+        },
+      },
+    };
+    write.mockResolvedValueOnce(confirmed);
+    rs.mocked(service.requestMonitorPermission).mockResolvedValueOnce(confirmed);
+    await chooseOption(modifierFor('Example'), 'Option');
+    fireEvent.click(saveButton());
+    await screen.findByText(/Shortcuts saved/);
+    fireEvent.click(button(allow));
+    await waitFor(() => expect(result()).toHaveTextContent('lensX still needs Input Monitoring permission.'));
+    expect(screen.queryByText(/Shortcuts saved/)).not.toBeInTheDocument();
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  test('explains failed settings navigation and confirms only dispatch on retry', async () => {
+    const { service } = await start();
+    rs.mocked(service.openMonitorSettings).mockRejectedValueOnce(new Error('/private/path'));
+    fireEvent.click(button(open));
+    await waitFor(() => expect(result()).toHaveTextContent('Could not open System Settings.'));
+    expect(features()).toHaveTextContent('System Settings → Privacy & Security → Input Monitoring');
+    expect(document.body).not.toHaveTextContent('/private/path');
+    fireEvent.click(button(open));
+    await waitFor(() => expect(result()).toHaveTextContent('Sent a request to open System Settings.'));
+    expect(features()).toHaveTextContent('System Settings → Privacy & Security → Input Monitoring');
+    expect(features()).toHaveTextContent('Saved · permission required');
+    expect(service.openMonitorSettings).toHaveBeenCalledTimes(2);
+    expect(service.requestMonitorPermission).not.toHaveBeenCalled();
+    expect(button(check)).toBeEnabled();
+  });
+
+  test('drops a late settings error after the permission state changed at the same revision', async () => {
+    const { service, publish } = await start();
+    const opening = pendingResponse<void>();
+    rs.mocked(service.openMonitorSettings).mockReturnValueOnce(opening.promise);
+    fireEvent.click(button(open));
+    expect(result()).toHaveTextContent('Opening settings…');
+    act(() => publish(featureSnapshot('monitor_unavailable')));
+    act(() => publish(featureSnapshot()));
+    await act(async () => opening.reject(new Error('stale')));
+    expect(result()).not.toHaveTextContent(/Could not open System Settings|Opening settings/);
+    expect(button(open)).toBeEnabled();
+  });
+
+  for (const operation of [allow, check]) {
+    test(`reports a failed ${operation} despite an unrelated keyboard layout update`, async () => {
+      const { service, publish } = await start();
+      const command = pendingResponse();
+      rs.mocked(operation === allow ? service.requestMonitorPermission : service.recheckMonitor).mockReturnValueOnce(
+        command.promise,
+      );
+      fireEvent.click(button(operation));
+      act(() => publish({ ...featureSnapshot(), key_labels: { Space: 'Bar' } }));
+      await act(async () => command.reject(new Error('unsafe error')));
+      expect(result()).toHaveTextContent(
+        operation === allow ? 'Could not request permission.' : 'Could not check input monitoring.',
+      );
+      expect(button(operation)).toBeEnabled();
+      expect(screen.getByText('Ctrl + Shift + Bar')).toBeInTheDocument();
+      expect(service.recheckMonitor).toHaveBeenCalledTimes(operation === allow ? 1 : 2);
+    });
+
+    test(`reconciles ${operation} with newer layout labels using one read-only check`, async () => {
+      const { service, publish } = await start();
+      const command = pendingResponse();
+      const verify = pendingResponse();
+      rs.mocked(operation === allow ? service.requestMonitorPermission : service.recheckMonitor).mockReturnValueOnce(
+        command.promise,
+      );
+      rs.mocked(service.recheckMonitor).mockReturnValueOnce(verify.promise);
+      fireEvent.click(button(operation));
+      const key_labels = { Space: 'Bar' };
+      act(() => publish({ ...featureSnapshot(), key_labels }));
+      await act(async () => {
+        fireEvent(window, new Event('focus'));
+      });
+      await act(async () => command.resolve(featureSnapshot('active')));
+      expect(result()).toHaveTextContent('Checking input monitoring…');
+      expect(result()).not.toHaveTextContent(/still needs|is active/);
+      expect(screen.getByText('Ctrl + Shift + Bar')).toBeInTheDocument();
+      await act(async () => verify.resolve({ ...featureSnapshot('active'), key_labels }));
+      expect(result()).toHaveTextContent('Input monitoring is active.');
+      expect(screen.getByText('Ctrl + Shift + Bar')).toBeInTheDocument();
+      expect(service.requestMonitorPermission).toHaveBeenCalledTimes(operation === allow ? 1 : 0);
+      expect(service.recheckMonitor).toHaveBeenCalledTimes(operation === allow ? 2 : 3);
+    });
+  }
+
+  test('bounds automatic checks when fresh metadata keeps arriving', async () => {
+    const { service, publish } = await start();
+    const request = pendingResponse();
+    const verify = pendingResponse();
+    rs.mocked(service.requestMonitorPermission).mockReturnValueOnce(request.promise);
+    rs.mocked(service.recheckMonitor).mockReturnValueOnce(verify.promise);
+    fireEvent.click(button(allow));
+    act(() => publish({ ...featureSnapshot(), key_labels: { Space: 'Bar' } }));
+    await act(async () => request.resolve(featureSnapshot('active')));
+    act(() => publish({ ...featureSnapshot(), key_labels: { Space: 'Spacebar' } }));
+    await act(async () => verify.resolve(featureSnapshot('active')));
+    expect(result()).toHaveTextContent('Could not check input monitoring.');
+    expect(screen.getByText('Ctrl + Shift + Spacebar')).toBeInTheDocument();
+    expect(button(check)).toBeEnabled();
+    expect(service.recheckMonitor).toHaveBeenCalledTimes(2);
+    expect(service.requestMonitorPermission).toHaveBeenCalledTimes(1);
+  });
+
+  test('retains request failure feedback across the queued return check', async () => {
+    const { service } = await start();
+    const request = pendingResponse();
+    rs.mocked(service.requestMonitorPermission).mockReturnValueOnce(request.promise);
+    fireEvent.click(button(allow));
+    await act(async () => {
+      fireEvent(window, new Event('focus'));
+    });
+    await act(async () => request.reject(new Error('request failed')));
+    expect(service.recheckMonitor).toHaveBeenCalledTimes(2);
+    expect(result()).toHaveTextContent('Could not request permission.');
+    expect(button(allow)).toBeEnabled();
+  });
+
+  test('keeps the latest labels without a second check when the monitor result agrees', async () => {
+    const { service, publish } = await start();
+    const request = pendingResponse();
+    rs.mocked(service.requestMonitorPermission).mockReturnValueOnce(request.promise);
+    fireEvent.click(button(allow));
+    act(() => publish({ ...featureSnapshot(), key_labels: { Space: 'Bar' } }));
+    await act(async () => request.resolve(featureSnapshot()));
+    expect(screen.getByText('Ctrl + Shift + Bar')).toBeInTheDocument();
+    expect(result()).toHaveTextContent('lensX still needs Input Monitoring permission.');
+    expect(service.recheckMonitor).toHaveBeenCalledTimes(1);
+  });
+
+  test('keeps confirmed values and allows retry after a rejected request or malformed recheck', async () => {
+    const { service } = await start();
+    rs.mocked(service.requestMonitorPermission).mockRejectedValueOnce(new Error('/private/path'));
+    fireEvent.click(button(allow));
+    await waitFor(() => expect(result()).toHaveTextContent('Could not request permission.'));
+    expect(document.body).not.toHaveTextContent('/private/path');
+    rs.mocked(service.recheckMonitor).mockRejectedValueOnce(new ShortcutError('invalid_response'));
+    fireEvent.click(button(check));
+    await waitFor(() => expect(result()).toHaveTextContent('Could not check input monitoring.'));
+    expect(modifierFor('Example')).toHaveTextContent('Cmd');
+    fireEvent.click(button(allow));
+    await waitFor(() => expect(result()).toHaveTextContent('lensX still needs Input Monitoring permission.'));
+    expect(service.requestMonitorPermission).toHaveBeenCalledTimes(2);
+  });
+
+  test('offers a recheck without a permission prompt while observation is unavailable', async () => {
+    const { service } = await start(featureSnapshot('monitor_unavailable'));
+    expect(within(features()).getAllByText('Saved · input monitoring unavailable')).toHaveLength(2);
+    for (const name of [allow, open]) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
+    fireEvent.click(button(check));
+    await waitFor(() => expect(result()).toHaveTextContent('Input monitoring is still unavailable.'));
+    expect(features()).toHaveTextContent(/quit.*reopen/i);
+    expect(service.requestMonitorPermission).not.toHaveBeenCalled();
+    expect(service.openMonitorSettings).not.toHaveBeenCalled();
+  });
+
+  test('merges return signals, waits for actual recovery and restores focus to the affected row', async () => {
+    const { service, publish, write } = await start();
+    rs.mocked(service.recheckMonitor).mockResolvedValueOnce(featureSnapshot('monitor_unavailable'));
+    await act(async () => {
+      fireEvent(window, new Event('focus'));
+      fireEvent(document, new Event('visibilitychange'));
+    });
+    await within(features()).findAllByText('Saved · input monitoring unavailable');
+    expect(screen.queryByText('Input monitoring is active.')).not.toBeInTheDocument();
+    expect(service.recheckMonitor).toHaveBeenCalledTimes(2);
+    button(check).focus();
+    act(() => publish(featureSnapshot('active')));
+    await waitFor(() => expect(modifierFor('Example')).toHaveFocus());
+    expect(result()).toHaveTextContent('Input monitoring is active.');
+    expect(screen.queryByRole('button', { name: check })).not.toBeInTheDocument();
+    expect(service.requestMonitorPermission).not.toHaveBeenCalled();
+    expect(service.openMonitorSettings).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  test('combines multiple returns during a check into one trailing silent recheck', async () => {
+    const { service } = await start();
+    const recheck = pendingResponse();
+    rs.mocked(service.recheckMonitor)
+      .mockReturnValueOnce(recheck.promise)
+      .mockResolvedValueOnce(featureSnapshot('active'));
+    fireEvent.click(button(check));
+    expect(result()).toHaveTextContent('Checking input monitoring…');
+    await act(async () => {
+      fireEvent(window, new Event('focus'));
+    });
+    await act(async () => {
+      fireEvent(document, new Event('visibilitychange'));
+    });
+    expect(service.recheckMonitor).toHaveBeenCalledTimes(2);
+    await act(async () => recheck.resolve(featureSnapshot()));
+    await waitFor(() => expect(result()).toHaveTextContent('Input monitoring is active.'));
+    expect(service.recheckMonitor).toHaveBeenCalledTimes(3);
+    expect(service.requestMonitorPermission).not.toHaveBeenCalled();
+    expect(service.openMonitorSettings).not.toHaveBeenCalled();
+  });
+
+  test('offers retry when a silent recheck of previously active features fails', async () => {
+    const { service } = await start(featureSnapshot('active'));
+    expect(screen.queryByRole('button', { name: check })).not.toBeInTheDocument();
+    rs.mocked(service.recheckMonitor).mockRejectedValueOnce(new Error('/private/path'));
+    fireEvent(window, new Event('focus'));
+    await waitFor(() => expect(result()).toHaveTextContent(/Could not check input monitoring.*last confirmed/));
+    expect(features()).not.toHaveTextContent('/private/path');
+    expect(screen.queryByRole('button', { name: allow })).not.toBeInTheDocument();
+    fireEvent.click(button(check));
+    await waitFor(() => expect(result()).toHaveTextContent('Input monitoring is active.'));
+    expect(screen.queryByRole('button', { name: check })).not.toBeInTheDocument();
+    expect(service.requestMonitorPermission).not.toHaveBeenCalled();
+  });
+
+  test('ignores a late failure after a newer same-revision status and leaves other focus alone', async () => {
+    const { service, publish } = await start();
+    const recheck = pendingResponse();
+    rs.mocked(service.recheckMonitor).mockReturnValueOnce(recheck.promise);
+    fireEvent.click(button(check));
+    await waitFor(() => expect(result()).toHaveTextContent('Checking input monitoring…'));
+    addButton().focus();
+    act(() => publish(featureSnapshot('active')));
+    await act(async () => recheck.reject(new Error('late failure')));
+    expect(result()).toHaveTextContent('Input monitoring is active.');
+    expect(screen.queryByText(/Could not check input monitoring/)).not.toBeInTheDocument();
+    expect(addButton()).toHaveFocus();
+  });
+
+  test('clears obsolete guidance when all related bindings disappear during an operation', async () => {
+    const { service, publish } = await start();
+    const request = pendingResponse();
+    rs.mocked(service.requestMonitorPermission).mockReturnValueOnce(request.promise);
+    fireEvent.click(button(allow));
+    expect(result()).toHaveTextContent('Requesting permission…');
+    const cleared = await makeService().service.read();
+    act(() => publish({ ...cleared, configuration: defaultShortcutConfiguration(1) }));
+    await act(async () => request.resolve(featureSnapshot()));
+    expect(features()).not.toHaveTextContent(/permission|monitoring/i);
+    expect(addButton()).toBeEnabled();
+  });
+
+  test('shows no repair controls for unavailable targets alone', async () => {
+    const { service } = await setup({ initial: featureSnapshot('target_unavailable'), actions: [] });
+    expect(screen.getAllByText('Saved · action unavailable')).toHaveLength(2);
+    for (const name of [allow, open, check]) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
+    expect(service.requestMonitorPermission).not.toHaveBeenCalled();
+  });
+
+  test('preserves a conflicting modifier draft on recheck and cancels only recording on blur', async () => {
+    const { service, write, endRecording } = await start();
+    await chooseOption(modifierFor('Example'), 'Ctrl');
+    fireEvent.click(saveButton());
+    const conflict = 'This shortcut is already used by Other tool.';
+    await screen.findByText(conflict);
+    fireEvent.click(button(check));
+    await waitFor(() => expect(result()).toHaveTextContent('lensX still needs Input Monitoring permission.'));
+    fireEvent(window, new Event('blur'));
+    fireEvent(window, new Event('focus'));
+    await waitFor(() => expect(service.recheckMonitor).toHaveBeenCalledTimes(3));
+    expect(modifierFor('Example')).toHaveTextContent('Ctrl');
+    expect(screen.getByText(conflict)).toBeInTheDocument();
+    fireEvent.keyDown(modifierFor('Example'), { key: 'Escape' });
+    await editRecovery();
+    expect(button(allow)).toBeDisabled();
+    expect(button(open)).toBeDisabled();
+    fireEvent(window, new Event('blur'));
+    await waitFor(() => expect(endRecording).toHaveBeenCalledWith('lease_1'));
+    expect(write).not.toHaveBeenCalled();
+  });
 });
 
 describe('shortcut editor Escape cancellation', () => {

@@ -1261,6 +1261,94 @@
               "type": "string",
               "minLength": 1
             },
+            "monitor": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "openSettings": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "checkAgain": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "path": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "return": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "repair": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "unavailable": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "request": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "open": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "check": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "permissionRequired": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "monitorUnavailable": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "opened": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "openFailed": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "requestFailed": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "checkFailed": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "active": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "openSettings",
+                "checkAgain",
+                "path",
+                "return",
+                "repair",
+                "unavailable",
+                "request",
+                "open",
+                "check",
+                "permissionRequired",
+                "monitorUnavailable",
+                "opened",
+                "openFailed",
+                "requestFailed",
+                "checkFailed",
+                "active"
+              ]
+            },
             "reset": {
               "type": "string",
               "minLength": 1
@@ -1629,6 +1717,7 @@
             "configure",
             "permissionDescription",
             "permission",
+            "monitor",
             "reset",
             "resetConfirm",
             "resetDescription",

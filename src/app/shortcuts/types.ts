@@ -99,6 +99,8 @@ export interface ShortcutService {
   endRecording(leaseId: string): Promise<void>;
   subscribeRecording(listener: (event: ShortcutRecordingEvent) => void): Promise<() => void>;
   requestMonitorPermission(): Promise<ShortcutSnapshot>;
+  openMonitorSettings(): Promise<void>;
+  recheckMonitor(): Promise<ShortcutSnapshot>;
   updateTargets(actionIds: readonly string[]): Promise<ShortcutSnapshot>;
 }
 

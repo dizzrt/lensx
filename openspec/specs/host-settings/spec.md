@@ -440,3 +440,80 @@ Shortcut settings MUST provide accessible recording, editing, optional-binding c
 - **THEN** after all keys are released, the last complete valid candidate remains visible; native registered-chord candidates are also displayed immediately
 - **THEN** a new recording does not present the old binding as a new successful capture; incomplete, multiple-primary-key, unknown, reserved, and IME input cannot become a new saved candidate
 - **THEN** ending or blurring recording clears transient held-key state without changing confirmed bindings
+
+### Requirement: Shortcut settings MUST locate monitoring issues at the affected bindings
+
+Shortcut settings MUST distinguish missing permission, unavailable monitoring, active bindings and unavailable targets using confirmed saved bindings. Each affected double tap MUST identify its Launcher or Action target. Recovery controls belong only in affected groups and MUST NOT imply that a working chord needs changes.
+
+#### Scenario: Only feature double taps lack permission
+
+- **WHEN** the Launcher chord works and saved double Cmd for ConfigLens and double Ctrl for Translation both require permission
+- **THEN** each Action row MUST identify its saved but unauthorized binding, with shared permission, settings navigation and recheck actions in Feature shortcuts
+- **THEN** the Launcher row and application-local detach chord MUST NOT show a monitoring fault or ask the user to change their shortcut
+
+#### Scenario: Launcher and Action double taps both require permission
+
+- **WHEN** both groups contain unauthorized double taps and a separate Action target is unavailable
+- **THEN** each affected group MUST offer nearby recovery controls sharing progress while preserving the repair explanation for a failed sole Launcher entry
+- **THEN** the unavailable target MUST retain its own status, editing and clearing controls without promising that authorization will restore that Action
+
+#### Scenario: Monitoring is unavailable
+
+- **WHEN** the Host reports unavailable observation without a missing-permission status
+- **THEN** the page MUST explain that double taps cannot currently execute and offer a recheck and guidance for persistent failure
+- **THEN** the page MUST NOT infer either a grant or a denial or recommend repeated permission requests
+
+#### Scenario: No confirmed double tap needs repair
+
+- **WHEN** there are only chords, draft double taps or unavailable targets, or all relevant double taps are active
+- **THEN** the page MUST omit unrelated permission controls, stale warnings and empty placeholders while preserving editing
+
+### Requirement: Monitoring actions MUST provide explicit feedback and next steps
+
+For user-initiated permission, navigation and recheck actions, settings MUST provide accessible progress and outcomes even if status is unchanged. Feedback MUST support English, Simplified Chinese, light and dark themes, keyboard use and assistive technology. Saving, accepting a navigation request or dismissing a prompt MUST NOT imply double-tap recovery.
+
+#### Scenario: No prompt appears or permission is still missing
+
+- **WHEN** a permission request completes with the binding still requiring access
+- **THEN** the page MUST end its busy indication, explicitly report that this copy of lensX still lacks access, and offer Input Monitoring settings, the manual path and a recheck. A prior save message cannot stand in for the result
+- **THEN** if the switch is already on, guidance MUST explain quitting and reopening lensX, then removing only the stale lensX entry if needed, adding the current app and restarting as prompted. It MUST NOT assert a signing mismatch or user denial
+
+#### Scenario: The system accepts or rejects navigation
+
+- **WHEN** the user chooses to open Input Monitoring settings
+- **THEN** the page MUST distinguish a submitted request from failure and provide the localized System Settings → Privacy & Security → Input Monitoring path and a way to recheck after returning in either case
+- **THEN** failure MUST allow retry without exposing native errors or private paths
+
+#### Scenario: An operation fails or the user clicks repeatedly
+
+- **WHEN** a user repeats a pending action, the Host call fails or a response fails validation
+- **THEN** settings MUST prevent duplicate system interactions. On failure they MUST clear busy state, offer safe retry feedback and retain the last confirmed values without presenting them as a fresh result
+- **THEN** monitoring feedback MUST NOT replace save errors, conflicts or unsubmitted ordinary edits
+
+#### Scenario: Complete recovery with the keyboard or assistive technology
+
+- **WHEN** the user operates the controls by keyboard in either supported language or theme or changes language or theme during feedback
+- **THEN** controls MUST have distinguishable localized names and visible focus. Status MUST be available as text and accessible to assistive technology without relying on color
+- **THEN** if recovery removes the focused action, focus MUST return to a usable control in the affected row without stealing focus from another control or app
+
+### Requirement: Returning to Shortcuts MUST silently refresh monitoring status
+
+Settings MUST obtain current double-tap status on return to a mounted Shortcuts page, re-entry or explicit recheck, even without a configuration revision change or status event. Refresh MUST preserve window behavior and editing safeguards.
+
+#### Scenario: Access is restored before observation resumes
+
+- **WHEN** a user returns from System Settings and the Host reports pending observation followed by a ready monitor
+- **THEN** settings MUST keep the affected double taps inactive while pending, then clear their warnings and recovery controls and announce recovery after confirmation
+- **THEN** the user MUST NOT have to save again. Return MUST NOT prompt, navigate back to settings, pull a hidden window forward or execute a binding
+
+#### Scenario: Permission or monitoring remains unchanged
+
+- **WHEN** the page regains focus or visibility or is reopened with unchanged status and the user requests another check
+- **THEN** settings MUST coalesce concurrent return signals and keep accurate row status. A completed explicit check MUST state whether permission is still needed or observation is still unavailable and retain the relevant next step
+- **THEN** ordinary drafts MUST survive within the mounted page while blur or hiding still cancels chord recording
+
+#### Scenario: Late responses and navigation
+
+- **WHEN** an old operation succeeds or fails after a newer status at the same revision, a section change, binding removal, closure or reopening
+- **THEN** stale results MUST NOT restore old warnings, overwrite newer status, affect another page, change a draft or block new actions
+- **THEN** a new page MUST use newly confirmed results without accumulating listeners or repeating authorization

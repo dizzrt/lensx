@@ -427,6 +427,138 @@ fn pending_delivery_is_bounded_expires_and_claims_current_bindings_once() {
 }
 
 #[test]
+fn permission_recovery_reactivates_only_current_feature_double_taps_without_saving() {
+    let (mut service, disk, _) = fixture();
+    let config_id = "dev.lensx.config-lens.open";
+    let translation_id = "dev.lensx.translation.open";
+    let cmd = Trigger::ModifierDoubleTap {
+        modifier: "cmd".into(),
+    };
+    let ctrl = Trigger::ModifierDoubleTap {
+        modifier: "ctrl".into(),
+    };
+    let mut config = service.configuration.clone();
+    config.actions = [
+        (config_id.into(), cmd.clone()),
+        (translation_id.into(), ctrl.clone()),
+    ]
+    .into();
+    let targets = BTreeSet::from([config_id.into(), translation_id.into()]);
+    service.update_targets(targets.clone()).unwrap();
+    service.set_monitor(MonitorStatus::PermissionRequired);
+    let saved = service.save(0, config).unwrap();
+    let launcher = &saved.configuration.launcher;
+    let generation = service.registrations[launcher].generation;
+    // Keeping a read borrow makes even an attempted stage or discard fail this test.
+    let _unchanged = disk.0.borrow();
+    for (monitor, expected) in [
+        (
+            MonitorStatus::PermissionRequired,
+            BindingStatus::PermissionRequired,
+        ),
+        (
+            MonitorStatus::Unavailable,
+            BindingStatus::MonitorUnavailable,
+        ),
+    ] {
+        service.set_monitor(monitor);
+        for (target, trigger) in [(config_id, &cmd), (translation_id, &ctrl)] {
+            assert!(service
+                .snapshot()
+                .bindings
+                .iter()
+                .any(|binding| { binding.target == target && binding.status == expected }));
+            assert_eq!(service.trigger(trigger, 1), Effect::None);
+        }
+        assert!(service.admission().can_hide());
+        assert_eq!(service.press(launcher, generation, true, 2), Effect::Toggle);
+        assert_eq!(service.press(launcher, generation, false, 3), Effect::None);
+    }
+    service.update_targets([config_id.into()].into()).unwrap();
+    service.set_monitor(MonitorStatus::Active);
+    assert!(service.snapshot().bindings.iter().any(|binding| {
+        binding.target == translation_id && binding.status == BindingStatus::TargetUnavailable
+    }));
+    assert_eq!(service.trigger(&ctrl, 4), Effect::None);
+    service.update_targets(targets).unwrap();
+    assert!(service.pending.is_empty());
+    for (target, trigger) in [(config_id, &cmd), (translation_id, &ctrl)] {
+        let Effect::Action(invocation) = service.trigger(trigger, 5) else {
+            panic!("expected the recovered feature binding");
+        };
+        assert_eq!(invocation.action_id, target);
+        assert_eq!(invocation.binding_revision, saved.configuration.revision);
+        assert!(service.mark_shown(invocation.invocation_id, 6));
+        assert!(!service.mark_shown(invocation.invocation_id, 7));
+        assert!(service.acknowledge(invocation.invocation_id, true, 8));
+    }
+    assert!(service.pending.is_empty());
+    assert_eq!(service.snapshot().configuration, saved.configuration);
+}
+
+#[test]
+fn permission_loss_retires_only_passive_actions_waiting_for_host_readiness() {
+    let (mut service, _, _) = fixture();
+    let tap = Trigger::ModifierDoubleTap {
+        modifier: "ctrl".into(),
+    };
+    let mut config = action_configuration(&service);
+    config.actions.insert("com.other.open".into(), tap.clone());
+    service
+        .update_targets(["com.test.open".into(), "com.other.open".into()].into())
+        .unwrap();
+    service.save(0, config).unwrap();
+    service.set_monitor(MonitorStatus::Active);
+    let Effect::Action(passive) = service.trigger(&tap, 1) else {
+        panic!("expected an admitted double tap");
+    };
+    let Effect::Action(ordinary) = service.trigger(&chord("KeyK"), 2) else {
+        panic!("expected an admitted chord");
+    };
+    for entry in [&passive, &ordinary] {
+        assert!(service.mark_shown(entry.invocation_id, 3));
+    }
+    service.set_monitor(MonitorStatus::PermissionRequired);
+    service.set_monitor(MonitorStatus::Active);
+    assert_eq!(service.ready(true, 4), vec![ordinary]);
+    assert!(!service.acknowledge(passive.invocation_id, true, 5));
+    let failures = service.take_failures();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].invocation_id, passive.invocation_id);
+    assert_eq!(failures[0].code, "delivery_failed");
+}
+
+#[test]
+fn recovery_after_a_launcher_edit_does_not_restore_the_old_double_tap() {
+    let (mut service, disk, native) = fixture();
+    let mut config = service.configuration.clone();
+    let original = Trigger::ModifierDoubleTap {
+        modifier: "cmd".into(),
+    };
+    let replacement = Trigger::ModifierDoubleTap {
+        modifier: "option".into(),
+    };
+    config.launcher = original.clone();
+    service.set_monitor(MonitorStatus::PermissionRequired);
+    let mut edited = service.save(0, config).unwrap().configuration;
+    edited.launcher = replacement.clone();
+    let saved = service.save(edited.revision, edited).unwrap();
+    let _unchanged = disk.0.borrow();
+    assert!(!service.admission().can_hide());
+    service.set_monitor(MonitorStatus::Unavailable);
+    assert_eq!(service.trigger(&replacement, 1), Effect::None);
+    service.set_monitor(MonitorStatus::Active);
+    assert!(service.admission().can_hide());
+    assert_eq!(service.trigger(&original, 2), Effect::None);
+    assert_eq!(service.trigger(&replacement, 3), Effect::Toggle);
+    service.set_monitor(MonitorStatus::PermissionRequired);
+    assert_eq!(service.trigger(&replacement, 4), Effect::None);
+    assert!(!service.admission().can_hide());
+    assert!(native.0.borrow().keys.is_empty());
+    assert_eq!(service.snapshot().configuration, saved.configuration);
+}
+
+#[test]
 fn saved_double_taps_are_inactive_without_permission_and_snapshot_is_safe() {
     let (mut service, _, _) = fixture();
     service.set_monitor(MonitorStatus::PermissionRequired);

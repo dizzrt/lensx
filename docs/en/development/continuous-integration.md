@@ -49,9 +49,12 @@ and `check` commands retain their repository-wide lifecycle semantics.
 The `ci-lensx-frontend` Gate prepares public workspace package outputs before
 their first consumer runs. It discovers workspace members, derives the complete
 transitive build closure, and builds it in topological order, including
-`@lensx/plugin-contract` before `@lensx/plugin-cli`. Identical Contract and CLI
-preparation shared by type-check and test stages runs once per Gate invocation;
-template builds with stage-specific environment semantics remain distinct.
+`@lensx/plugin-contract` before both `@lensx/plugin-cli` and `@lensx/plugin-sdk`.
+The detached-window tests import official plugin code that consumes the SDK's
+public types, so the SDK must be built before checking the tests. Identical
+Contract, CLI and SDK preparation runs once per Gate invocation across the
+type-check and test stages. Template builds with stage-specific environment
+semantics remain distinct.
 
 This preparation is owned by the Gate registry for both GitHub Actions and
 local reproduction. It does not trust pre-existing `dist` directories and must
